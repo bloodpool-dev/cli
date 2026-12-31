@@ -1,0 +1,18 @@
+apps/bloodpool/src/add.blood
+  h_093079bc0942b8 198-260,1869-1929,1933
+apps/bloodpool/src/cli_tests.blood
+  h_093079bc0942b8 950-963
+apps/bloodpool/src/main.blood
+  h_093079bc0942b8 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e86805294331ddb769ca1aea70407df99b50cac1",
+  "prompts": {},
+  "humans": {
+    "h_093079bc0942b8": {
+      "author": "BlueT - Matthew Lien - 練喆明 <BlueT@BlueT.org>"
+    }
+  }
+}
