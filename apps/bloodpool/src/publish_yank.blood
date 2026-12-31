@@ -1,0 +1,900 @@
+namespace bloodpool.cli
+
+pub const CLI_SSHSIG_PUBLISH_NS: str = "bloodpool.publish.v1"
+pub const CLI_SSHSIG_YANK_NS: str = "bloodpool.yank.v1"
+
+@derive(std.Json)
+pub struct CliPublishReq {
+    pub scope: str
+    pub pkg_slug: str
+    pub repo_url: str
+    pub tag: str
+    pub commit_sha: str = ""
+    pub subpath: str = ""
+    pub description: str = ""
+    pub license: str = ""
+    pub auth_method: str
+    pub sshsig_principal: str = ""
+    pub sshsig_signature: str = ""
+    pub sshsig_timestamp: i64 = 0i64
+    pub sshsig_audience: str = ""
+    pub sshsig_nonce: str = ""
+}
+
+@derive(std.Json)
+priv struct ServerPublishRespCli {
+    pub ok: bool = false
+    pub address: str = ""
+    pub blood_name: str = ""
+    pub version: str = ""
+    pub tree_hash: str = ""
+    pub commit_sha: str = ""
+    pub cooldown_until_epoch: i64 = 0i64
+    pub transparency_seq: i64 = 0i64
+    pub verification_job_ids: Vec<i64> = []
+    pub repaired_static_artifacts: bool = false
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PublishReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: Option<CliErrorDetail>
+    pub registry: str
+    pub dry_run: bool
+    pub blood_name: str = ""
+    pub version: str = ""
+    pub repo_url: str = ""
+    pub tag: str = ""
+    pub commit_sha: str = ""
+    pub subpath: str = ""
+    pub tree_hash: str = ""
+    pub auth_method: str = ""
+    pub cooldown_until_epoch: i64 = 0i64
+    pub cooldown_until_utc: str = ""
+    pub self_test_command: str = ""
+    pub transparency_seq: i64 = 0i64
+    pub verification_job_ids: Vec<i64> = []
+    pub repaired_static_artifacts: bool = false
+    pub workspace_members: Vec<str> = []
+    pub url: str = ""
+    pub findings: Vec<bloodpool.core.Finding> = []
+}
+
+@derive(std.Json)
+pub struct CliYankReq {
+    pub scope: str
+    pub pkg_slug: str
+    pub version: str
+    pub reason: str = ""
+    pub auth_method: str = "sshsig"
+    pub sshsig_principal: str = ""
+    pub sshsig_signature: str = ""
+    pub sshsig_timestamp: i64 = 0i64
+    pub sshsig_audience: str = ""
+    pub sshsig_nonce: str = ""
+}
+
+@derive(std.Json)
+priv struct ServerYankRespCli {
+    pub ok: bool = false
+    pub address: str = ""
+    pub version: str = ""
+    pub yanked_at_epoch: i64 = 0i64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct YankReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: Option<CliErrorDetail>
+    pub registry: str
+    pub dry_run: bool
+    pub blood_name: str
+    pub version: str
+    pub reason: str
+    pub auth_method: str = ""
+    pub yanked_at_epoch: i64 = 0i64
+    pub yanked_at_utc: str = ""
+}
+
+/// Byte-exact `bloodpool.publish.v4` canonical payload matching `apps/server/src/handlers.blood`.
+pub fn canonical_publish_payload_cli(req: CliPublishReq) -> str {
+    "bloodpool.publish.v4\naudience=${req.sshsig_audience.len()}:${req.sshsig_audience}\nnonce=${req.sshsig_nonce.len()}:${req.sshsig_nonce}\nscope=${req.scope.len()}:${req.scope}\npkg=${req.pkg_slug.len()}:${req.pkg_slug}\nrepo=${req.repo_url.len()}:${req.repo_url}\ntag=${req.tag.len()}:${req.tag}\ncommit=${req.commit_sha.len()}:${req.commit_sha}\nsubpath=${req.subpath.len()}:${req.subpath}\ndescription=${req.description.len()}:${req.description}\nlicense=${req.license.len()}:${req.license}\ntimestamp=${req.sshsig_timestamp}\n"
+}
+
+/// Byte-exact `bloodpool.yank.v3` canonical payload matching `apps/server/src/handlers.blood`.
+pub fn canonical_yank_payload_cli(req: CliYankReq) -> str {
+    "bloodpool.yank.v3\naudience=${req.sshsig_audience.len()}:${req.sshsig_audience}\nnonce=${req.sshsig_nonce.len()}:${req.sshsig_nonce}\nscope=${req.scope.len()}:${req.scope}\npkg=${req.pkg_slug.len()}:${req.pkg_slug}\nversion=${req.version.len()}:${req.version}\nreason=${req.reason.len()}:${req.reason}\ntimestamp=${req.sshsig_timestamp}\n"
+}
+
+/// Converts a Git remote URL (`git@github.com:owner/repo.git`, `ssh://git@host[:22]/owner/repo.git`,
+/// or `https://host/owner/repo.git`) into a canonical portless `https://host/owner/repo` URL
+/// matching the server verifier's strict canonical HTTPS repository grammar.
+pub fn normalize_git_remote_to_https(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.len() == 0u64 || has_ctrl_or_nl_cli(t) { return Option.None }
+    if t.starts_with("https://") {
+        let Option.Some(norm) = bloodpool.core.normalize_https_repo_url(t) else { return Option.None }
+        let after_scheme = norm[8u64..norm.len()].clone()
+        let host_part = after_scheme.split("/")[0u64]
+        if host_part.contains(":") { return Option.None }
+        return Option.Some(norm)
+    }
+    if t.starts_with("ssh://") {
+        let rest = t[6u64..t.len()].clone()
+        let slash_pos = rest.len()
+        for i in 0u64..rest.len() {
+            if rest.byte(i) == '/' { slash_pos = i; break }
+        }
+        let host_part = rest[0u64..slash_pos].clone()
+        let path_part = rest[slash_pos..rest.len()].clone()
+        let at_pos: Option<u64> = Option.None
+        for i in 0u64..host_part.len() {
+            if host_part.byte(i) == '@' { at_pos = Option.Some(i) }
+        }
+        let host_port = match at_pos {
+            Option.Some(ai) => host_part[(ai + 1u64)..host_part.len()].clone()
+            Option.None => host_part
+        }
+        let host_only = if host_port.ends_with(":22") && host_port.len() > 3u64 {
+            host_port[0u64..(host_port.len() - 3u64)].clone()
+        } else if host_port.contains(":") {
+            return Option.None
+        } else {
+            host_port
+        }
+        if host_only.len() == 0u64 || path_part.len() <= 1u64 { return Option.None }
+        return bloodpool.core.normalize_https_repo_url("https://${host_only}${path_part}")
+    }
+    // SCP-like syntax: `git@github.com:owner/repo.git`
+    let colon_pos: Option<u64> = Option.None
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b == ':' { colon_pos = Option.Some(i); break }
+        if b == '/' { break }
+    }
+    if colon_pos is Option.Some(cp) {
+        let lhs = t[0u64..cp].clone()
+        let rhs = t[(cp + 1u64)..t.len()].clone()
+        let at_pos: Option<u64> = Option.None
+        for i in 0u64..lhs.len() {
+            if lhs.byte(i) == '@' { at_pos = Option.Some(i) }
+        }
+        let host = match at_pos {
+            Option.Some(ai) => lhs[(ai + 1u64)..lhs.len()].clone()
+            Option.None => lhs
+        }
+        if host.len() == 0u64 || host.contains(":") || rhs.len() == 0u64 || rhs.starts_with("/") { return Option.None }
+        return bloodpool.core.normalize_https_repo_url("https://${host}/${rhs}")
+    }
+    Option.None
+}
+
+/// Environment passed strictly to `ssh-add` / `ssh-keygen` (includes `SSH_AUTH_SOCK` when set,
+/// while NEVER leaking `SSH_AUTH_SOCK` to `blood` or `git` subprocesses!).
+priv fn ssh_signing_env() -> Vec<str> needs { std.sys.Env } {
+    match std.sys.Env.var("SSH_AUTH_SOCK") {
+        Option.Some(sock) if sock.len() > 0u64 => {
+            let ks: [str; 1] = ["SSH_AUTH_SOCK"]
+            let vs: [str; 1] = [sock]
+            child_env_allowlisted(ks, vs)
+        }
+        _ => {
+            let ks: [str; 0] = []
+            let vs: [str; 0] = []
+            child_env_allowlisted(ks, vs)
+        }
+    }
+}
+
+/// Checks an explicit SSH key file (`--key`):
+/// - For public key selectors (`*.pub` containing a valid RFC 8709 `ssh-ed25519` key), verifies it
+///   is a regular file so `ssh-agent` (`-U -f <pub>`) can select the exact identity without requiring 0600.
+/// - For private keys, verifies regular file (no symlinks) AND strict POSIX `0600`/`0400` permissions!
+pub fn validate_ssh_private_key_file(key_path: str) -> Option<CliErrorDetail> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(key_path)? } catch {
+        std.sys.IoError { kind, path } => {
+            return Option.Some(CliErrorDetail {
+                code: "ssh_key_not_found",
+                message: "cannot inspect SSH key '${path}': ${kind}",
+                hint: "pass a valid Ed25519 key path with `--key ~/.ssh/id_ed25519` (or `~/.ssh/id_ed25519.pub` for ssh-agent)",
+            })
+        }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        return Option.Some(CliErrorDetail {
+            code: "ssh_key_not_regular_file",
+            message: "SSH key '${key_path}' is not a regular file (symlinks and directories are refused)",
+            hint: "pass the direct path to your regular Ed25519 key file",
+        })
+    }
+    if key_path.ends_with(".pub") {
+        let Option.Some(raw_pub) = read_text_opt(key_path) else {
+            return Option.Some(CliErrorDetail {
+                code: "invalid_ssh_pubkey_selector",
+                message: "cannot read UTF-8 public key selector '${key_path}'",
+                hint: "pass a valid OpenSSH `ssh-ed25519` `.pub` file to select a key in `ssh-agent`",
+            })
+        }
+        if normalize_ssh_ed25519_pubkey_cli(raw_pub) is Option.None {
+            return Option.Some(CliErrorDetail {
+                code: "invalid_ssh_pubkey_selector",
+                message: "'${key_path}' is not a valid RFC 8709 `ssh-ed25519` public key",
+                hint: "pass an Ed25519 `.pub` file for ssh-agent or a `0600` private key file",
+            })
+        }
+        return Option.None
+    }
+    // Enforce strict POSIX 0600 / 0400 mode for private keys whenever the filesystem reports POSIX bits!
+    if st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 {
+        return Option.Some(CliErrorDetail {
+            code: "ssh_key_insecure_permissions",
+            message: "SSH private key '${key_path}' is accessible by group or others (refusing insecure permissions)",
+            hint: "tighten permissions with `chmod 600 ${key_path}` before signing",
+        })
+    }
+    Option.None
+}
+
+/// Signs `payload` using OpenSSH `ssh-keygen -Y sign` with an explicit `0600` private key (`--key`),
+/// an explicit `.pub` selector against `ssh-agent` (`--key <file>.pub`), OR the first Ed25519 key
+/// loaded in `ssh-agent` (`-U -f <agent.pub>`).
+pub fn sign_sshsig_cli(
+    key_path: str,
+    ns_name: str,
+    payload: str,
+) -> (Option<str>, Option<CliErrorDetail>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let scratch = try { make_scratch_dir_named("sshsig")? } catch {
+        std.sys.IoError { kind, path } => {
+            return (Option.None, Option.Some(CliErrorDetail {
+                code: "scratch_dir_failed",
+                message: "failed to create 0700 signing scratch directory (${kind}): ${path}",
+                hint: "check TMPDIR permissions",
+            }))
+        }
+    }
+    defer remove_tree_best_effort(scratch)
+
+    let payload_file = path_join(scratch, "payload.txt")
+    let wrote = try {
+        std.sys.Fs.write(payload_file, std.bytes.of_str(payload))?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            return (Option.None, Option.Some(CliErrorDetail {
+                code: "payload_write_failed",
+                message: "failed to write signing payload (${kind}): ${path}",
+                hint: "check TMPDIR permissions",
+            }))
+        }
+    }
+    let _ = wrote
+
+    let s_env = Option.Some(ssh_signing_env())
+    let sign_argv: Vec<str> = []
+    if key_path.len() > 0u64 {
+        if validate_ssh_private_key_file(key_path) is Option.Some(err) {
+            return (Option.None, Option.Some(err))
+        }
+        if key_path.ends_with(".pub") {
+            if std.sys.Env.var("SSH_AUTH_SOCK") is Option.None {
+                return (Option.None, Option.Some(CliErrorDetail {
+                    code: "no_ssh_agent_for_pubkey",
+                    message: "`--key ${key_path}` selects a public key in `ssh-agent`, but `SSH_AUTH_SOCK` is not set",
+                    hint: "start `ssh-agent` and load the matching private key via `ssh-add`, or pass the `0600` private key file directly",
+                }))
+            }
+            let raw_pub = read_text_opt(key_path) ?? ""
+            let Option.Some(canon_pub) = normalize_ssh_ed25519_pubkey_cli(raw_pub) else {
+                return (Option.None, Option.Some(CliErrorDetail {
+                    code: "invalid_ssh_pubkey_selector",
+                    message: "'${key_path}' is not a valid `ssh-ed25519` public key",
+                    hint: "pass a valid Ed25519 `.pub` file",
+                }))
+            }
+            let staged_pub = path_join(scratch, "selected.pub")
+            let _ = try { std.sys.Fs.write(staged_pub, std.bytes.of_str("${canon_pub}\n"))?; true } catch {
+                std.sys.IoError { kind, path } => {
+                    return (Option.None, Option.Some(CliErrorDetail {
+                        code: "agent_pub_write_failed",
+                        message: "failed to stage public key selector (${kind}): ${path}",
+                        hint: "check TMPDIR permissions",
+                    }))
+                }
+            }
+            sign_argv = ["-Y", "sign", "-U", "-f", staged_pub, "-n", ns_name.clone(), payload_file.clone()]
+        } else {
+            sign_argv = ["-Y", "sign", "-f", key_path.clone(), "-n", ns_name.clone(), payload_file.clone()]
+        }
+    } else {
+        // Default: sign via `ssh-agent` (`SSH_AUTH_SOCK`) using the first loaded `ssh-ed25519` key!
+        if std.sys.Env.var("SSH_AUTH_SOCK") is Option.None {
+            return (Option.None, Option.Some(CliErrorDetail {
+                code: "no_signing_key",
+                message: "no `--key` provided and `SSH_AUTH_SOCK` is not set (ssh-agent unavailable)",
+                hint: "load an Ed25519 key via `ssh-add ~/.ssh/id_ed25519`, pass `--key ~/.ssh/id_ed25519`, or set `BLOODPOOL_OIDC_TOKEN` in CI",
+            }))
+        }
+        let add_out = try { run_cmd("ssh-add", ["-L"], "", s_env, 10u64)? } catch {
+            std.sys.IoError { kind, .. } => {
+                return (Option.None, Option.Some(CliErrorDetail {
+                    code: "ssh_add_failed",
+                    message: "failed to query `ssh-agent` via `ssh-add -L` (${kind})",
+                    hint: "ensure OpenSSH is installed or pass `--key ~/.ssh/id_ed25519`",
+                }))
+            }
+        }
+        if exit_code_of(add_out.status) != 0u8 {
+            return (Option.None, Option.Some(CliErrorDetail {
+                code: "ssh_agent_empty",
+                message: "`ssh-add -L` reported no loaded identities: ${first_nonempty_output(add_out)}",
+                hint: "add your Ed25519 key with `ssh-add ~/.ssh/id_ed25519` or pass `--key ~/.ssh/id_ed25519`",
+            }))
+        }
+        let agent_pub: Option<str> = Option.None
+        for line in add_out.stdout.split("\n") {
+            if normalize_ssh_ed25519_pubkey_cli(line) is Option.Some(canon) {
+                agent_pub = Option.Some(canon)
+                break
+            }
+        }
+        let Option.Some(pub_line) = agent_pub else {
+            return (Option.None, Option.Some(CliErrorDetail {
+                code: "no_ed25519_in_agent",
+                message: "no `ssh-ed25519` identity found in `ssh-agent`",
+                hint: "add an Ed25519 key with `ssh-add ~/.ssh/id_ed25519` or pass `--key ~/.ssh/id_ed25519`",
+            }))
+        }
+        let pub_file = path_join(scratch, "agent.pub")
+        let _ = try { std.sys.Fs.write(pub_file, std.bytes.of_str("${pub_line}\n"))?; true } catch {
+            std.sys.IoError { kind, path } => {
+                return (Option.None, Option.Some(CliErrorDetail {
+                    code: "agent_pub_write_failed",
+                    message: "failed to stage agent public key (${kind}): ${path}",
+                    hint: "check TMPDIR permissions",
+                }))
+            }
+        }
+        sign_argv = ["-Y", "sign", "-U", "-f", pub_file, "-n", ns_name.clone(), payload_file.clone()]
+    }
+
+    let sign_out = try { run_cmd("ssh-keygen", sign_argv, "", s_env, 30u64)? } catch {
+        std.sys.IoError { kind, .. } => {
+            return (Option.None, Option.Some(CliErrorDetail {
+                code: "ssh_keygen_failed",
+                message: "failed to run `ssh-keygen -Y sign` (${kind})",
+                hint: "install OpenSSH 8.2+ (`ssh-keygen`)",
+            }))
+        }
+    }
+    if exit_code_of(sign_out.status) != 0u8 {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "sshsig_sign_failed",
+            message: "`ssh-keygen -Y sign` failed: ${first_nonempty_output(sign_out)}",
+            hint: "verify your SSH Ed25519 key is unlocked in `ssh-agent` or pass `--key <path>`",
+        }))
+    }
+    let sig_file = "${payload_file}.sig"
+    let Option.Some(sig_txt) = read_text_opt(sig_file) else {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "sshsig_missing_output",
+            message: "`ssh-keygen -Y sign` succeeded but did not produce '${sig_file}'",
+            hint: "verify OpenSSH 8.2+ is installed",
+        }))
+    }
+    (Option.Some(sig_txt.trim()), Option.None)
+}
+
+priv fn split_two_seg_scope_slug(blood_name: str) -> Option<(str, str)> {
+    match bloodpool.core.validate_package_name(blood_name) {
+        bloodpool.core.NameStatus.ValidTwoSegment { scope, pkg } => Option.Some((scope, pkg))
+        _ => Option.None
+    }
+}
+
+/// Checks whether `git ls-remote --tags origin` output contains a peeled commit SHA matching `want_sha`.
+priv fn remote_tag_matches_sha(ls_out: str, tag: str, want_sha: str) -> bool {
+    let peeled_ref = "refs/tags/${tag}^{}"
+    let plain_ref = "refs/tags/${tag}"
+    let saw_peeled = false
+    let plain_match = false
+    for line in ls_out.split("\n") {
+        let t = line.trim()
+        if t.len() < 42u64 { continue }
+        let sha = t[0u64..40u64].clone()
+        let rest = t[40u64..t.len()].trim()
+        if rest == peeled_ref {
+            saw_peeled = true
+            if sha == want_sha { return true }
+        } else if rest == plain_ref {
+            if sha == want_sha { plain_match = true }
+        }
+    }
+    !saw_peeled && plain_match
+}
+
+priv fn publish_err(args: PublishCliArgs, exit_code: u8, err: CliErrorDetail, findings: Vec<bloodpool.core.Finding> = []) -> PublishReport {
+    PublishReport {
+        schema_version: 1u64,
+        ok: false,
+        exit_code,
+        error: Option.Some(err.clone()),
+        registry: args.global.registry.clone(),
+        dry_run: args.dry_run,
+        findings: findings.clone(),
+    }
+}
+
+/// Executes `bloodpool publish [options] [./path]` with workspace-root member listing, full local
+/// preflight (`run_check_publish`), clean working tree check, peeled 40-char Git commit SHA binding,
+/// remote tag verification, SSHSIG (`ssh-agent` or `0600` `--key`) / OIDC signing, and `POST /v1/publish`.
+pub fn run_publish(args: PublishCliArgs) -> PublishReport needs {
+    RegistryHttp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let reg = args.global.registry.clone()
+    let target_dir = try { std.sys.Fs.resolve(args.target)? } catch {
+        std.sys.IoError { kind, path } => {
+            return publish_err(args, 1u8, CliErrorDetail {
+                code: "target_not_found",
+                message: "cannot resolve publish target '${path}': ${kind}",
+                hint: "pass a valid local Blood package directory (default `.`)",
+            })
+        }
+    }
+    let pkg_manifest_path = path_join(target_dir, "package.blood")
+    let ws_manifest_path = path_join(target_dir, "workspace.blood")
+    let has_pkg = try { is_regular_package_marker(pkg_manifest_path)? } catch { std.sys.IoError { .. } => false }
+    if !has_pkg {
+        let has_ws = try { is_regular_package_marker(ws_manifest_path)? } catch { std.sys.IoError { .. } => false }
+        if has_ws {
+            let members = match read_text_opt(ws_manifest_path) {
+                Option.Some(wt) => bloodpool.core.parse_workspace_manifest(wt)
+                Option.None => []
+            }
+            let sample = if members.len() > 0u64 { members[0u64].clone() } else { "pkg/mylib" }
+            return PublishReport {
+                schema_version: 1u64,
+                ok: false,
+                exit_code: 2u8,
+                error: Option.Some(CliErrorDetail {
+                    code: "workspace_root_publish",
+                    message: "'${target_dir}' is a multi-package workspace root (no direct package.blood); pick one member package to publish",
+                    hint: "run `bloodpool publish ./${sample}`",
+                }),
+                registry: reg,
+                dry_run: args.dry_run,
+                workspace_members: members,
+            }
+        }
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "no_package_manifest",
+            message: "no regular package.blood found in '${target_dir}'",
+            hint: "run `bloodpool publish` inside a Blood package directory",
+        })
+    }
+
+    // 1. Run full local + isolated consumer publish-readiness preflight first!
+    verbose_log(args.global, "running `bloodpool publish check` preflight on ${target_dir}")
+    let preflight = run_check_publish(CheckPublishArgs {
+        target: target_dir.clone(),
+        target_parsed: bloodpool.core.ParsedTarget.LocalPath { path: target_dir.clone() },
+        name: "",
+        tag: "",
+        subpath: "",
+        allow_legacy_name: false,
+        skip_external: false,
+        run_tests: false,
+        global: args.global.clone(),
+    })?
+    if !preflight.ok {
+        let perr = preflight.error ?? CliErrorDetail {
+            code: "publish_check_failed",
+            message: "local publish preflight failed; fix findings before publishing",
+            hint: "run `bloodpool publish check ${args.target}` for full details",
+        }
+        return publish_err(args, 1u8, perr, preflight.findings)
+    }
+
+    let Option.Some((scope, pkg_slug)) = split_two_seg_scope_slug(preflight.package_name) else {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "non_canonical_package_name",
+            message: "package name '${preflight.package_name}' is not a canonical two-segment `<scope>.<pkg>` name",
+            hint: "rename first with `bloodpool rename -n <scope>.<pkg> ${args.target}`",
+        }, preflight.findings)
+    }
+
+    let Option.Some(mtxt) = read_text_opt(pkg_manifest_path) else {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "unreadable_manifest",
+            message: "failed to read UTF-8 package.blood from '${pkg_manifest_path}'",
+            hint: "check file permissions",
+        }, preflight.findings)
+    }
+    let minfo = bloodpool.core.parse_package_manifest(mtxt)
+    let raw_tag = if args.tag.len() > 0u64 { args.tag.clone() } else { "v${minfo.version}" }
+    let release_tag = if raw_tag.starts_with("refs/tags/") && raw_tag.len() > 10u64 {
+        raw_tag[10u64..raw_tag.len()].clone()
+    } else {
+        raw_tag
+    }
+
+    // 2. Verify Git repository state: clean working tree, strict `refs/tags/<tag>^{commit}` peel, HEAD match, public HTTPS remote, pushed tag!
+    let g_env = Option.Some(git_env_allowlisted())
+    let top_out = run_cmd("git", ["rev-parse", "--show-toplevel"], target_dir, g_env, 15u64)?
+    if exit_code_of(top_out.status) != 0u8 {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "not_a_git_repo",
+            message: "'${target_dir}' is not inside a Git repository",
+            hint: "initialize Git, push to a public HTTPS repository, and tag `${release_tag}`",
+        }, preflight.findings)
+    }
+    let git_root = std.sys.Fs.resolve(top_out.stdout.trim())?
+    let rel_sub = std.path.relative_in(std.path.host_flavor(), git_root, target_dir).replace("\\", "/")
+    let subpath = if rel_sub == "." || rel_sub.len() == 0u64 { "" } else { clean_member_rel(rel_sub) }
+    if subpath.len() > 0u64 && !is_confined_rel_subpath(subpath) {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "invalid_subpath",
+            message: "package path '${subpath}' relative to Git root is not a confined subpath",
+            hint: "ensure the package resides inside the repository without symlinks escaping root",
+        }, preflight.findings)
+    }
+
+    let st_out = run_cmd("git", ["status", "--porcelain"], git_root, g_env, 15u64)?
+    if exit_code_of(st_out.status) != 0u8 || st_out.stdout.trim().len() > 0u64 {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "dirty_working_tree",
+            message: "Git working tree has uncommitted or untracked changes (refusing to publish uncommitted state)",
+            hint: "commit or stash all changes, tag `${release_tag}`, and push before running `bloodpool publish`",
+        }, preflight.findings)
+    }
+
+    let peel_out = run_cmd("git", ["rev-parse", "--verify", "refs/tags/${release_tag}^{commit}"], git_root, g_env, 15u64)?
+    if exit_code_of(peel_out.status) != 0u8 {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "git_tag_not_found",
+            message: "local Git tag 'refs/tags/${release_tag}' was not found",
+            hint: "create and push the release tag: `git tag -a ${release_tag} -m \"${release_tag}\" && git push origin ${release_tag}`",
+        }, preflight.findings)
+    }
+    let commit_sha = peel_out.stdout.trim()
+    if commit_sha.len() != 40u64 || !is_commit_sha(commit_sha) {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "invalid_commit_sha",
+            message: "peeled commit '${commit_sha}' for tag '${release_tag}' is not a 40-char hex SHA-1",
+            hint: "ensure the Git repository uses standard SHA-1 object IDs",
+        }, preflight.findings)
+    }
+    let head_out = run_cmd("git", ["rev-parse", "--verify", "HEAD"], git_root, g_env, 15u64)?
+    if exit_code_of(head_out.status) != 0u8 || head_out.stdout.trim() != commit_sha {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "head_tag_mismatch",
+            message: "current HEAD (${head_out.stdout.trim()}) does not match tag '${release_tag}' (${commit_sha})",
+            hint: "checkout `${release_tag}` or tag HEAD before publishing",
+        }, preflight.findings)
+    }
+
+    let rem_out = run_cmd("git", ["remote", "get-url", "origin"], git_root, g_env, 15u64)?
+    if exit_code_of(rem_out.status) != 0u8 {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "missing_git_origin",
+            message: "no Git `origin` remote configured in '${git_root}'",
+            hint: "add a public HTTPS remote with `git remote add origin https://github.com/<owner>/<repo>`",
+        }, preflight.findings)
+    }
+    let Option.Some(repo_url) = normalize_git_remote_to_https(rem_out.stdout) else {
+        let safe_origin = redact_url_for_error(rem_out.stdout.trim())
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "invalid_git_origin",
+            message: "Git `origin` remote '${safe_origin}' cannot be normalized to a canonical portless HTTPS URL",
+            hint: "point `origin` at a public HTTPS Git repository (GitHub/GitLab/Codeberg without custom port or embedded credentials)",
+        }, preflight.findings)
+    }
+
+    // Query remote tag directly via the public HTTPS `repo_url` (works even when local `origin` uses SSH + agent!)
+    let ls_out = run_cmd("git", ["ls-remote", "--tags", repo_url.clone(), "refs/tags/${release_tag}", "refs/tags/${release_tag}^{}"], git_root, g_env, 30u64)?
+    if exit_code_of(ls_out.status) != 0u8 || !remote_tag_matches_sha(ls_out.stdout, release_tag, commit_sha) {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "tag_not_pushed",
+            message: "tag '${release_tag}' (${commit_sha}) is not pushed to public remote '${repo_url}'",
+            hint: "push the tag first: `git push origin ${release_tag}`",
+        }, preflight.findings)
+    }
+
+    let oidc_jwt_opt: Option<str> = if args.key_path.len() == 0u64 { std.sys.Env.var("BLOODPOOL_OIDC_TOKEN") } else { Option.None }
+    let use_oidc = match oidc_jwt_opt {
+        Option.Some(t) if t.trim().len() > 0u64 => true
+        _ => false
+    }
+    let auth_method = if use_oidc { "oidc" } else { "sshsig" }
+    let principal = if args.principal.len() > 0u64 { args.principal.clone() } else { "${scope}@bloodpool.dev" }
+    if !use_oidc {
+        if !is_valid_sshsig_principal_cli(principal) {
+            return publish_err(args, 2u8, CliErrorDetail {
+                code: "invalid_principal",
+                message: "invalid SSHSIG principal '${principal}'",
+                hint: "use `--principal <scope>@bloodpool.dev`",
+            }, preflight.findings)
+        }
+        if args.key_path.len() > 0u64 {
+            if validate_ssh_private_key_file(args.key_path) is Option.Some(kerr) {
+                return publish_err(args, 1u8, kerr, preflight.findings)
+            }
+        }
+    }
+
+    // 3. Dry-run stops cleanly AFTER validating key/principal & Git state, BEFORE signing or network POST!
+    if args.dry_run {
+        return PublishReport {
+            schema_version: 1u64,
+            ok: true,
+            exit_code: 0u8,
+            error: Option.None,
+            registry: reg,
+            dry_run: true,
+            blood_name: preflight.package_name,
+            version: minfo.version,
+            repo_url,
+            tag: release_tag,
+            commit_sha,
+            subpath,
+            tree_hash: preflight.tree_hash,
+            auth_method,
+            findings: preflight.findings,
+        }
+    }
+
+    let doc_desc = ""
+    for line in mtxt.split("\n") {
+        let lt = line.trim()
+        if lt.starts_with("///") {
+            doc_desc = lt[3u64..lt.len()].trim()
+            if doc_desc.len() > 200u64 {
+                doc_desc = doc_desc[0u64..doc_desc.floor_char_boundary(200u64)].clone()
+            }
+            break
+        } else if lt.len() > 0u64 {
+            break
+        }
+    }
+    let pub_req = CliPublishReq {
+        scope: scope.clone(),
+        pkg_slug: pkg_slug.clone(),
+        repo_url: repo_url.clone(),
+        tag: release_tag.clone(),
+        commit_sha: commit_sha.clone(),
+        subpath: subpath.clone(),
+        description: doc_desc,
+        license: "",
+        auth_method: auth_method.clone(),
+    }
+    let bearer_opt: Option<str> = Option.None
+    if use_oidc {
+        bearer_opt = Option.Some((oidc_jwt_opt ?? "").trim())
+    } else {
+        let Option.Some(nonce) = random_hex_cli(32u64) else {
+            return publish_err(args, 1u8, CliErrorDetail {
+                code: "rng_failed",
+                message: "failed to generate cryptographic publish nonce",
+                hint: "retry shortly",
+            }, preflight.findings)
+        }
+        pub_req.sshsig_principal = principal
+        pub_req.sshsig_timestamp = now_unix_secs_cli()
+        pub_req.sshsig_audience = reg.clone()
+        pub_req.sshsig_nonce = nonce
+        let payload = canonical_publish_payload_cli(pub_req)
+        let (sig_opt, sig_err) = sign_sshsig_cli(args.key_path, CLI_SSHSIG_PUBLISH_NS, payload)
+        let Option.Some(sig) = sig_opt else {
+            return publish_err(args, 1u8, sig_err ?? CliErrorDetail { code: "sshsig_sign_failed", message: "failed to sign publish payload", hint: "" }, preflight.findings)
+        }
+        pub_req.sshsig_signature = sig
+    }
+
+    verbose_log(args.global, "POST ${reg}/v1/publish (${preflight.package_name}@${minfo.version}, auth=${auth_method})")
+    let req_json = std.json.encode(pub_req)
+    let resp = try { RegistryHttp.post_json("${reg}/v1/publish", req_json, bearer_opt, 180u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return publish_err(args, 1u8, CliErrorDetail {
+                code: "publish_network_error",
+                message: "failed to reach ${reg}/v1/publish (${kind}): ${path}",
+                hint: "check network connectivity; you can safely retry `bloodpool publish`",
+            }, preflight.findings)
+        }
+    }
+    if resp.status != 201u16 && resp.status != 200u16 {
+        return publish_err(args, 1u8, parse_server_api_error(resp, "publish_rejected"), preflight.findings)
+    }
+    let decoded: Option<ServerPublishRespCli> = try {
+        Option.Some(std.json.decode<ServerPublishRespCli>(resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(pdoc) = decoded else {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "invalid_publish_response",
+            message: "registry returned malformed JSON after publish",
+            hint: "check live status via `bloodpool publish status ${preflight.package_name}@${minfo.version}`",
+        }, preflight.findings)
+    }
+    if !pdoc.ok || pdoc.blood_name != preflight.package_name || pdoc.version != minfo.version {
+        return publish_err(args, 1u8, CliErrorDetail {
+            code: "invalid_publish_response",
+            message: "registry publish response did not confirm '${preflight.package_name}@${minfo.version}' (ok=${pdoc.ok}, blood_name='${pdoc.blood_name}', version='${pdoc.version}')",
+            hint: "check live status via `bloodpool publish status ${preflight.package_name}@${minfo.version}`",
+        }, preflight.findings)
+    }
+    let final_name = pdoc.blood_name
+    let final_ver = pdoc.version
+    let cd_utc = format_utc_epoch_cli(pdoc.cooldown_until_epoch)
+    let self_test = format_local_install_cmd(reg, "${final_name}@${final_ver}", true)
+    PublishReport {
+        schema_version: 1u64,
+        ok: true,
+        exit_code: 0u8,
+        error: Option.None,
+        registry: reg.clone(),
+        dry_run: false,
+        blood_name: final_name.clone(),
+        version: final_ver.clone(),
+        repo_url,
+        tag: release_tag,
+        commit_sha: if pdoc.commit_sha.len() > 0u64 { pdoc.commit_sha } else { commit_sha },
+        subpath,
+        tree_hash: if pdoc.tree_hash.len() > 0u64 { pdoc.tree_hash } else { preflight.tree_hash },
+        auth_method,
+        cooldown_until_epoch: pdoc.cooldown_until_epoch,
+        cooldown_until_utc: cd_utc,
+        self_test_command: self_test,
+        transparency_seq: pdoc.transparency_seq,
+        verification_job_ids: pdoc.verification_job_ids,
+        repaired_static_artifacts: pdoc.repaired_static_artifacts,
+        url: "${reg}/p/${final_name}/${final_ver}",
+        findings: preflight.findings,
+    }
+}
+
+priv fn yank_err(args: YankCliArgs, exit_code: u8, err: CliErrorDetail) -> YankReport {
+    YankReport {
+        schema_version: 1u64,
+        ok: false,
+        exit_code,
+        error: Option.Some(err.clone()),
+        registry: args.global.registry.clone(),
+        dry_run: args.dry_run,
+        blood_name: args.blood_name.clone(),
+        version: args.version.clone(),
+        reason: args.reason.clone(),
+    }
+}
+
+/// Executes `bloodpool yank [options] <scope>.<pkg>@<ver>` using SSHSIG (`ssh-agent` or `0600` `--key`)
+/// or CI OIDC (`BLOODPOOL_OIDC_TOKEN`) against `POST ${registry}/v1/releases/yank`.
+pub fn run_yank(args: YankCliArgs) -> YankReport needs {
+    RegistryHttp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio
+} {
+    let reg = args.global.registry.clone()
+    let Option.Some((scope, pkg_slug)) = split_two_seg_scope_slug(args.blood_name) else {
+        return yank_err(args, 2u8, CliErrorDetail {
+            code: "invalid_package_name",
+            message: "'${args.blood_name}' is not a canonical two-segment `<scope>.<pkg>` name",
+            hint: "pass `<scope>.<pkg>@<ver>`, e.g. `bloodpool yank bluet.fletcher4@0.1.0`",
+        })
+    }
+    let oidc_jwt_opt: Option<str> = if args.key_path.len() == 0u64 { std.sys.Env.var("BLOODPOOL_OIDC_TOKEN") } else { Option.None }
+    let use_oidc = match oidc_jwt_opt {
+        Option.Some(t) if t.trim().len() > 0u64 => true
+        _ => false
+    }
+    let auth_method = if use_oidc { "oidc" } else { "sshsig" }
+
+    let principal = if args.principal.len() > 0u64 { args.principal.clone() } else { "${scope}@bloodpool.dev" }
+    if !use_oidc {
+        if !is_valid_sshsig_principal_cli(principal) {
+            return yank_err(args, 2u8, CliErrorDetail {
+                code: "invalid_principal",
+                message: "invalid SSHSIG principal '${principal}'",
+                hint: "use `--principal <scope>@bloodpool.dev`",
+            })
+        }
+        if args.key_path.len() > 0u64 {
+            if validate_ssh_private_key_file(args.key_path) is Option.Some(kerr) {
+                return yank_err(args, 1u8, kerr)
+            }
+        }
+    }
+
+    if args.dry_run {
+        return YankReport {
+            schema_version: 1u64,
+            ok: true,
+            exit_code: 0u8,
+            error: Option.None,
+            registry: reg,
+            dry_run: true,
+            blood_name: args.blood_name.clone(),
+            version: args.version.clone(),
+            reason: args.reason.clone(),
+            auth_method,
+        }
+    }
+
+    let yreq = CliYankReq {
+        scope: scope.clone(),
+        pkg_slug: pkg_slug.clone(),
+        version: args.version.clone(),
+        reason: args.reason.clone(),
+        auth_method: auth_method.clone(),
+    }
+    let bearer_opt: Option<str> = Option.None
+    if use_oidc {
+        bearer_opt = Option.Some((oidc_jwt_opt ?? "").trim())
+    } else {
+        let Option.Some(nonce) = random_hex_cli(32u64) else {
+            return yank_err(args, 1u8, CliErrorDetail {
+                code: "rng_failed",
+                message: "failed to generate cryptographic yank nonce",
+                hint: "retry shortly",
+            })
+        }
+        yreq.sshsig_principal = principal
+        yreq.sshsig_timestamp = now_unix_secs_cli()
+        yreq.sshsig_audience = reg.clone()
+        yreq.sshsig_nonce = nonce
+        let payload = canonical_yank_payload_cli(yreq)
+        let (sig_opt, sig_err) = sign_sshsig_cli(args.key_path, CLI_SSHSIG_YANK_NS, payload)
+        let Option.Some(sig) = sig_opt else {
+            return yank_err(args, 1u8, sig_err ?? CliErrorDetail { code: "sshsig_sign_failed", message: "failed to sign yank payload", hint: "" })
+        }
+        yreq.sshsig_signature = sig
+    }
+
+    verbose_log(args.global, "POST ${reg}/v1/releases/yank (${args.blood_name}@${args.version}, auth=${auth_method})")
+    let resp = try { RegistryHttp.post_json("${reg}/v1/releases/yank", std.json.encode(yreq), bearer_opt, 60u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return yank_err(args, 1u8, CliErrorDetail {
+                code: "yank_network_error",
+                message: "failed to reach ${reg}/v1/releases/yank (${kind}): ${path}",
+                hint: "check network connectivity and retry",
+            })
+        }
+    }
+    if resp.status != 200u16 {
+        return yank_err(args, 1u8, parse_server_api_error(resp, "yank_rejected"))
+    }
+    let decoded: Option<ServerYankRespCli> = try {
+        Option.Some(std.json.decode<ServerYankRespCli>(resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(ydoc) = decoded else {
+        return yank_err(args, 1u8, CliErrorDetail {
+            code: "invalid_yank_response",
+            message: "registry returned malformed JSON from POST /v1/releases/yank (yank unconfirmed)",
+            hint: "verify release status immediately with `bloodpool publish status ${args.blood_name}@${args.version}`",
+        })
+    }
+    if !ydoc.ok || ydoc.version != args.version || ydoc.yanked_at_epoch <= 0i64 {
+        return yank_err(args, 1u8, CliErrorDetail {
+            code: "invalid_yank_response",
+            message: "registry response did not confirm yank of '${args.blood_name}@${args.version}'",
+            hint: "verify release status immediately with `bloodpool publish status ${args.blood_name}@${args.version}`",
+        })
+    }
+    YankReport {
+        schema_version: 1u64,
+        ok: true,
+        exit_code: 0u8,
+        error: Option.None,
+        registry: reg,
+        dry_run: false,
+        blood_name: args.blood_name.clone(),
+        version: args.version.clone(),
+        reason: args.reason.clone(),
+        auth_method,
+        yanked_at_epoch: ydoc.yanked_at_epoch,
+        yanked_at_utc: format_utc_epoch_cli(ydoc.yanked_at_epoch),
+    }
+}

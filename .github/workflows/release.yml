@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without v prefix (e.g. 0.1.0); dry-run multi-arch build without publishing"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build bloodpool CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_TOOLCHAIN: local
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            blood_arch: linux-x86_64
+            os_kind: linux
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            blood_arch: linux-arm64
+            os_kind: linux
+          - target: macos-arm64
+            runner: macos-15
+            blood_arch: macos-arm64
+            os_kind: macos
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+          else
+            RAW_VER="${INPUT_VERSION}"
+          fi
+          if ! [[ "${RAW_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z-]+)*$ ]]; then
+            echo "Invalid release version: '${RAW_VER}'" >&2
+            exit 1
+          fi
+          echo "version=${RAW_VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Linux toolchain dependencies
+        if: matrix.os_kind == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood v0.0.28 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_DIR="${RUNNER_TEMP}/blood"
+          DL_DIR="${RUNNER_TEMP}/blood-dl"
+          mkdir -p "${BLOOD_DIR}" "${DL_DIR}"
+          cd "${DL_DIR}"
+          TARBALL="blood-${BLOOD_VERSION}-${{ matrix.blood_arch }}.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 -O "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/SHA256SUMS.txt"
+          curl -fsSL --proto '=https' --tlsv1.2 -O "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${TARBALL}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            grep "  ${TARBALL}$" SHA256SUMS.txt | sha256sum -c -
+          else
+            grep "  ${TARBALL}$" SHA256SUMS.txt | shasum -a 256 -c -
+          fi
+          tar -xzf "${TARBALL}" -C "${BLOOD_DIR}"
+          echo "BLOOD_STD_STORE=${BLOOD_DIR}/std-store" >> "${GITHUB_ENV}"
+          echo "${BLOOD_DIR}" >> "${GITHUB_PATH}"
+
+      - name: Verify workspace and build release CLI binary
+        env:
+          REL_VERSION: ${{ steps.ver.outputs.version }}
+          REL_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check --all-errors
+          blood test
+          blood lint
+          mkdir -p dist/pkg
+          blood build bloodpool.cli.main --release -o dist/pkg/bloodpool
+          chmod 0755 dist/pkg/bloodpool
+          GOT_VER="$(./dist/pkg/bloodpool --version)"
+          echo "Built: ${GOT_VER}"
+          if [ "${GOT_VER}" != "bloodpool ${REL_VERSION}" ]; then
+            echo "error: CLI --version '${GOT_VER}' does not match release version 'bloodpool ${REL_VERSION}'" >&2
+            exit 1
+          fi
+          ./dist/pkg/bloodpool --json --version
+          ./dist/pkg/bloodpool completions bash | bash -n
+          ./dist/pkg/bloodpool completions zsh >/dev/null
+          ./dist/pkg/bloodpool completions fish >/dev/null
+          cp LICENSE dist/pkg/LICENSE
+          TAR_NAME="bloodpool-${REL_VERSION}-${REL_TARGET}.tar.gz"
+          tar -C dist/pkg -czf "dist/${TAR_NAME}" bloodpool LICENSE
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256")
+          else
+            (cd dist && shasum -a 256 "${TAR_NAME}" > "${TAR_NAME}.sha256")
+          fi
+          cat "dist/${TAR_NAME}.sha256"
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: |
+            dist/bloodpool-*.tar.gz
+            dist/bloodpool-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Assemble checksums, attest provenance & publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify all 3 target tarballs and assemble SHA256SUMS.txt
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            REL_VER="${GITHUB_REF_NAME#v}"
+          else
+            REL_VER="${INPUT_VERSION}"
+          fi
+          cd release-assets
+          : > SHA256SUMS.txt
+          for tgt in linux-arm64 linux-x86_64 macos-arm64; do
+            tar_file="bloodpool-${REL_VER}-${tgt}.tar.gz"
+            sum_file="${tar_file}.sha256"
+            test -f "${tar_file}" || { echo "missing ${tar_file}" >&2; exit 1; }
+            test -f "${sum_file}" || { echo "missing ${sum_file}" >&2; exit 1; }
+            sha256sum -c "${sum_file}"
+            cat "${sum_file}" >> SHA256SUMS.txt
+          done
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest SLSA build provenance (tag push only)
+        if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && github.event.repository.private == false
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            release-assets/bloodpool-*.tar.gz
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release on v* tag push
+        if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER_BODY="${TAG#v}"
+          FILES=(release-assets/bloodpool-*.tar.gz release-assets/SHA256SUMS.txt)
+          EXTRA_FLAGS=()
+          if [[ "${VER_BODY}" == *-* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          gh release create "${TAG}" "${FILES[@]}" \
+            "${EXTRA_FLAGS[@]}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "Bloodpool CLI ${TAG}" \
+            --generate-notes

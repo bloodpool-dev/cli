@@ -1,0 +1,2168 @@
+namespace bloodpool.cli
+
+priv const MAX_AUTHORITY_DETAIL_BYTES: u64 = 262_144u64
+
+/// Structured authority item mirroring Blood v0.0.26's `blood pkg add --json` `required[]` output.
+@derive(std.Eq, std.Show, std.Json)
+pub struct RequiredAuthorityItem {
+    pub name: str = ""
+    pub manifest: str = ""
+    pub direct: bool = false
+    pub test_only: bool = false
+    pub via: Vec<str> = []
+    pub caps: Vec<str> = []
+    pub allow_ffi: bool = false
+    pub allow_callbacks: Vec<str> = []
+    pub snippet: str = ""
+    pub cli_flags: str = ""
+}
+
+@derive(std.Json)
+priv struct NativePkgAddJson {
+    pub ok: bool = false
+    pub code: str = ""
+    pub exit_code: u8 = 0u8
+    pub error: str = ""
+    pub required: Vec<RequiredAuthorityItem> = []
+}
+
+/// Cooldown entry surfaced on exit-3 consent whenever a newly resolved direct or transitive
+/// registry release is still within its 24h post-publish cooldown window.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CooldownEntry {
+    pub blood_name: str
+    pub version: str
+    pub cooldown_until_epoch: i64
+    pub cooldown_until_utc: str
+    pub direct: bool
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AddReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: Option<CliErrorDetail>
+    pub code: str
+    pub spec: str
+    pub package_name: str
+    pub version: str
+    pub version_floor: str
+    pub tree_hash: str
+    pub commit: str
+    pub lock_path: str
+    pub dry_run: bool
+    pub rolled_back: bool
+    pub requires_human: bool
+    pub caps_unrestricted: bool
+    pub requested_caps: Vec<str>
+    pub missing_caps: Vec<str>
+    pub requires_ffi: bool
+    pub required_authority: Vec<RequiredAuthorityItem>
+    pub required_grants: Vec<str>
+    pub required_manifest_edits: Vec<str>
+    pub required_callbacks: Vec<str>
+    pub cooldown_releases: Vec<CooldownEntry> = []
+    pub grants_target: str
+    pub approval_argv: Vec<str>
+    pub approval_command: str
+    /// Diagnostic output on exit 3 (UTF-8-safe; full structured requirements live in `required_authority`).
+    pub authority_detail: str
+    pub findings: Vec<bloodpool.core.Finding>
+}
+
+priv struct LockSnapshot {
+    pub path: str
+    pub existed: bool
+    pub bytes: Vec<u8>
+}
+
+priv fn str_in_slice(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Returns capabilities declared by the target package that the caller has not explicitly approved.
+pub fn compute_missing_caps(required: [str], approved: [str]) -> Vec<str> {
+    let missing: Vec<str> = []
+    for r in required {
+        if !str_in_slice(approved, r) && !str_in_slice(missing.view_of(), r) {
+            missing.push(r.clone())
+        }
+    }
+    missing
+}
+
+priv fn clean_member_rel(raw: str) -> str {
+    let s = raw.trim()
+    while s.starts_with("./") && s.len() > 2u64 {
+        s = s[2u64..s.len()].clone()
+    }
+    while s.ends_with("/") && s.len() > 1u64 {
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    if s.len() == 0u64 { "." } else { s }
+}
+
+/// Matches a resolved member relative path (e.g. `"apps/app"` or `"."`) against a `workspace.blood`
+/// `members` entry (exact path, `"."`, single-segment glob `"pkgs/*"`, or recursive `"pkgs/**"`).
+priv fn workspace_member_matches(member_entry: str, rel_pkg: str) -> bool {
+    let m = clean_member_rel(member_entry)
+    let r = clean_member_rel(rel_pkg)
+    if m == r { return true }
+    if m == "*" {
+        return r != "." && !r.contains("/")
+    }
+    if m == "**" {
+        return true
+    }
+    if m.ends_with("/**") && m.len() > 3u64 {
+        let prefix = m[0u64..(m.len() - 2u64)].clone()
+        return r.starts_with(prefix) && r.len() > prefix.len()
+    }
+    if m.ends_with("/*") && m.len() > 2u64 {
+        let prefix = m[0u64..(m.len() - 1u64)].clone()
+        if r.starts_with(prefix) && r.len() > prefix.len() {
+            let tail = r[prefix.len()..r.len()].clone()
+            return !tail.contains("/")
+        }
+    }
+    false
+}
+
+/// Finds the enclosing Blood workspace root whose `workspace.blood` actually declares `manifest_dir`
+/// as a member (matching Blood v0.0.26's unbounded upward walk without stopping at `.git`, while
+/// never matching an unrelated ancestor `workspace.blood` that does not list `manifest_dir`!).
+pub fn find_workspace_root_for(manifest_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved_start = try { std.sys.Fs.resolve(manifest_dir)? } catch {
+        std.sys.IoError { .. } => manifest_dir.clone()
+    }
+    let flavor = std.path.host_flavor()
+    let cur = resolved_start.clone()
+    for _ in 0u64..64u64 {
+        if cur.len() == 0u64 { break }
+        let ws_file = path_join(cur, "workspace.blood")
+        let has_ws = try { is_regular_package_marker(ws_file)? } catch { std.sys.IoError { .. } => false }
+        if has_ws {
+            if read_text_opt(ws_file) is Option.Some(ws_txt) {
+                let rel = std.path.relative_in(flavor, cur, resolved_start)
+                let norm_rel = rel.replace("\\", "/")
+                for m in bloodpool.core.parse_workspace_manifest(ws_txt) {
+                    if workspace_member_matches(m, norm_rel) {
+                        return Option.Some(cur)
+                    }
+                }
+            }
+        }
+        let parent = path_parent(cur)
+        if parent.len() == 0u64 || parent == cur { break }
+        cur = parent
+    }
+    Option.None
+}
+
+/// Resolves the exact `package.lock` path Blood v0.0.26 will read and write for `manifest_dir`.
+pub fn find_effective_lock_path(manifest_dir: str) -> str needs { std.sys.Fs } {
+    match find_workspace_root_for(manifest_dir) {
+        Option.Some(ws_root) => path_join(ws_root, "package.lock")
+        Option.None => {
+            let resolved_start = try { std.sys.Fs.resolve(manifest_dir)? } catch {
+                std.sys.IoError { .. } => manifest_dir.clone()
+            }
+            path_join(resolved_start, "package.lock")
+        }
+    }
+}
+
+priv struct ApprovalDelta {
+    pub missing_caps: Vec<str> = []
+    pub needs_ffi: bool = false
+    pub missing_callbacks: Vec<str> = []
+    pub needs_recent: bool = false
+    /// Exact pinned `<scope>.<pkg>@<ver>` target so ALL registry exit-3 approval commands bind the exact audited release!
+    pub pinned_spec: str = ""
+    /// Authoritative `blake3:` digest pinned into registry exit-3 approval commands!
+    pub pinned_hash: str = ""
+}
+
+/// Builds POSIX-quoted human-approval `argv` and formatted shell command strictly for exit-3
+/// consent (`requires_human: true`). Preserves `--json` and custom `--registry` when set, pins
+/// registry approvals to the exact audited `<scope>.<pkg>@<ver>` + `--hash`, and intentionally
+/// omits `--dry-run` so the approval command performs the approved install.
+priv fn build_approval_argv(args: AddArgs, delta: ApprovalDelta) -> (Vec<str>, str) {
+    let argv: Vec<str> = ["bloodpool", "add"]
+    if args.global.json { argv.push("--json") }
+    if args.global.registry.len() > 0u64 && args.global.registry != DEFAULT_REGISTRY_ORIGIN {
+        argv.push("--registry")
+        argv.push(args.global.registry.clone())
+    }
+    if args.name.len() > 0u64 { argv.push("--name"); argv.push(args.name.clone()) }
+    if args.tag.len() > 0u64 { argv.push("--tag"); argv.push(args.tag.clone()) }
+    if args.rev.len() > 0u64 { argv.push("--rev"); argv.push(args.rev.clone()) }
+    if args.subpath.len() > 0u64 { argv.push("--path"); argv.push(args.subpath.clone()) }
+    if args.version_floor.len() > 0u64 { argv.push("--version"); argv.push(args.version_floor.clone()) }
+    let eff_hash = if args.expected_hash.len() > 0u64 { args.expected_hash.clone() } else { delta.pinned_hash.clone() }
+    if eff_hash.len() > 0u64 { argv.push("--hash"); argv.push(eff_hash) }
+    if args.is_test { argv.push("--test") }
+    if args.allow_insecure_http { argv.push("--allow-insecure-http") }
+    for c in args.caps {
+        argv.push("--caps")
+        argv.push(c.clone())
+    }
+    for m in delta.missing_caps {
+        if !str_in_slice(args.caps.view_of(), m) {
+            argv.push("--caps")
+            argv.push(m.clone())
+        }
+    }
+    if args.allow_ffi || delta.needs_ffi {
+        argv.push("--allow-ffi")
+    }
+    for cb in args.allow_callbacks {
+        argv.push("--allow-callback")
+        argv.push(cb.clone())
+    }
+    for mcb in delta.missing_callbacks {
+        if !str_in_slice(args.allow_callbacks.view_of(), mcb) {
+            argv.push("--allow-callback")
+            argv.push(mcb.clone())
+        }
+    }
+    if args.allow_recent || delta.needs_recent {
+        argv.push("--allow-recent")
+    }
+    argv.push("--")
+    let final_spec = if delta.pinned_spec.len() > 0u64 {
+        delta.pinned_spec.clone()
+    } else {
+        args.spec.clone()
+    }
+    argv.push(final_spec)
+    let cmd = bloodpool.core.try_format_argv_posix(argv.view_of()) ?? bloodpool.core.format_argv_posix(argv.view_of())
+    (argv, cmd)
+}
+
+/// Extracts every `Grant { ... }` snippet from exit-3 diagnostics using pure byte-level scanning
+/// (zero UTF-8 slice traps on multi-byte paths/CJK text, ignoring braces inside quoted strings!).
+pub fn extract_transitive_grants(diag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = diag.len()
+    let i: u64 = 0u64
+    while i + 6u64 <= n {
+        if bytes_match_at_cli(diag, i, "Grant ") || bytes_match_at_cli(diag, i, "Grant{") {
+            let j = i + 5u64
+            while j < n && (diag.byte(j) == ' ' || diag.byte(j) == '\t') { j += 1u64 }
+            if j < n && diag.byte(j) == '{' {
+                let depth: u64 = 1u64
+                let in_str = false
+                let esc = false
+                let k = j + 1u64
+                while k < n && depth > 0u64 {
+                    let b = diag.byte(k)
+                    if in_str {
+                        if esc { esc = false }
+                        else if b == '\\' { esc = true }
+                        else if b == '"' { in_str = false }
+                    } else {
+                        if b == '"' { in_str = true }
+                        else if b == '{' { depth += 1u64 }
+                        else if b == '}' { depth -= 1u64 }
+                    }
+                    k += 1u64
+                }
+                if depth == 0u64 {
+                    // Both `i` (ASCII 'G') and `k` (one byte past ASCII '}') are guaranteed UTF-8 char boundaries!
+                    let snip = diag[i..k].trim()
+                    if !str_in_slice(out.view_of(), snip) {
+                        out.push(snip)
+                    }
+                    i = k
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_ident_char_cli(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_cap_list_char_cli(b: u8) -> bool {
+    is_ident_char_cli(b) || b == ','
+}
+
+/// Extracts every `--allow-callback <ident>` requested in exit-3 diagnostics (pure byte-level matching).
+pub fn extract_callback_flags(diag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let marker = "--allow-callback"
+    let mlen = marker.len()
+    let n = diag.len()
+    let i: u64 = 0u64
+    while i + mlen < n {
+        if bytes_match_at_cli(diag, i, marker) {
+            let j = i + mlen
+            while j < n && (diag.byte(j) == ' ' || diag.byte(j) == '=' || diag.byte(j) == '\'' || diag.byte(j) == '"') {
+                j += 1u64
+            }
+            let start = j
+            while j < n && is_ident_char_cli(diag.byte(j)) { j += 1u64 }
+            if j > start {
+                let cb = diag[start..j].clone()
+                if !str_in_slice(out.view_of(), cb) {
+                    out.push(cb)
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Extracts ALL `--caps <Cap>[,<Cap>...]` flags suggested in exit-3 diagnostics (handling Blood v0.0.26's
+/// comma-separated `--caps Clock,Fs,Net` format AND pure byte-level scanning!).
+pub fn extract_cap_flags(diag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let marker = "--caps"
+    let mlen = marker.len()
+    let n = diag.len()
+    let i: u64 = 0u64
+    while i + mlen < n {
+        if bytes_match_at_cli(diag, i, marker) {
+            let after = diag.byte(i + mlen)
+            if after == ' ' || after == '=' {
+                let j = i + mlen
+                while j < n && (diag.byte(j) == ' ' || diag.byte(j) == '=' || diag.byte(j) == '\'' || diag.byte(j) == '"') {
+                    j += 1u64
+                }
+                let start = j
+                while j < n && is_cap_list_char_cli(diag.byte(j)) { j += 1u64 }
+                if j > start {
+                    let raw_list = diag[start..j].clone()
+                    for part in raw_list.split(",") {
+                        let cap = part.trim()
+                        if is_valid_cap_ident(cap) && !str_in_slice(out.view_of(), cap) {
+                            out.push(cap)
+                        }
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn raw_combined_output(o: std.sys.Output) -> str {
+    if o.stderr.len() > 0u64 && o.stdout.len() > 0u64 {
+        "${o.stderr}\n${o.stdout}"
+    } else if o.stderr.len() > 0u64 {
+        o.stderr.clone()
+    } else {
+        o.stdout.clone()
+    }
+}
+
+/// Checks that `path` (if it exists) is strictly a regular file (never a symlink/dir/FIFO!).
+priv fn verify_regular_or_absent(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { kind, path: err_p } => {
+            if kind is std.sys.IoKind.NotFound { return true }
+            fail std.sys.IoError { kind, path: err_p }
+        }
+    }
+}
+
+priv fn snapshot_regular_lockfile(path: str) -> Option<LockSnapshot> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !verify_regular_or_absent(path)? {
+        return Option.None
+    }
+    let existed = try { is_regular_package_marker(path)? } catch { std.sys.IoError { .. } => false }
+    let bytes: Vec<u8> = if existed { std.sys.Fs.read(path)? } else { [] }
+    Option.Some(LockSnapshot { path: path.clone(), existed, bytes })
+}
+
+/// Restores a snapshotted file ONLY if it actually changed from its snapshot AND (when `expected_after`
+/// is supplied) has not been concurrently modified by another process; refuses symlinks!
+priv fn restore_one_file_safe(
+    path: str,
+    existed: bool,
+    orig_bytes: [u8],
+    expected_after: Option<Vec<u8>>,
+    mut findings: Vec<bloodpool.core.Finding>,
+) -> (bool, bool) needs { std.sys.Fs, std.sys.Stdio } {
+    // Re-check file kind so we NEVER replace a symlink or directory!
+    let kind_ok = try { verify_regular_or_absent(path)? } catch { std.sys.IoError { .. } => false }
+    if !kind_ok {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "rollback_restore_failed",
+            message: "refusing to overwrite non-regular file or symlink '${path}' during rollback",
+            hint: "inspect '${path}' manually and restore from version control",
+        })
+        return (false, false)
+    }
+
+    let cur_exists = try { is_regular_package_marker(path)? } catch { std.sys.IoError { .. } => false }
+    if existed {
+        if !cur_exists {
+            if expected_after is Option.Some(_) {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "rollback_concurrent_modification",
+                    message: "file '${path}' was deleted concurrently by another process; skipping rollback to avoid undoing external deletion",
+                    hint: "review `git status` and restore '${path}' manually if desired",
+                })
+                return (false, false)
+            }
+        } else {
+            let cur_bytes = try { std.sys.Fs.read(path)? } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    findings.push(bloodpool.core.Finding {
+                        severity: "error",
+                        code: "rollback_restore_failed",
+                        message: "failed to read '${ep}' before rollback: ${kind}",
+                        hint: "inspect file permissions and restore '${ep}' from version control",
+                    })
+                    return (false, false)
+                }
+            }
+            if bytes_equal(cur_bytes.view_of(), orig_bytes) {
+                return (true, false)
+            }
+            if expected_after is Option.Some(exp) {
+                if !bytes_equal(cur_bytes.view_of(), exp.view_of()) {
+                    findings.push(bloodpool.core.Finding {
+                        severity: "error",
+                        code: "rollback_concurrent_modification",
+                        message: "file '${path}' was modified concurrently by another process; skipping rollback to avoid losing external edits",
+                        hint: "review `git diff ${path}` and reconcile manually",
+                    })
+                    return (false, false)
+                }
+            }
+        }
+        let own_orig: Vec<u8> = []
+        for b in orig_bytes { own_orig.push(b) }
+        try {
+            std.sys.Fs.write(path, own_orig)?
+            (true, true)
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                std.sys.Stdio.eprintln("error: failed to restore ${ep}: ${kind}")
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "rollback_restore_failed",
+                    message: "failed to restore '${ep}': ${kind}",
+                    hint: "inspect file permissions and restore '${ep}' from version control",
+                })
+                (false, false)
+            }
+        }
+    } else {
+        if !cur_exists {
+            return (true, false)
+        }
+        match expected_after {
+            Option.Some(exp) => {
+                let cur_bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+                if !bytes_equal(cur_bytes.view_of(), exp.view_of()) {
+                    findings.push(bloodpool.core.Finding {
+                        severity: "error",
+                        code: "rollback_concurrent_modification",
+                        message: "lockfile '${path}' was modified concurrently by another process; skipping removal",
+                        hint: "review '${path}' manually",
+                    })
+                    return (false, false)
+                }
+            }
+            Option.None => {
+                // File did not exist at snapshot and this transaction never recorded creating it:
+                // preserve unknown external file rather than deleting another process's lockfile!
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "rollback_concurrent_modification",
+                    message: "lockfile '${path}' was created concurrently by another process; skipping removal",
+                    hint: "review '${path}' manually",
+                })
+                return (false, false)
+            }
+        }
+        try {
+            std.sys.Fs.remove(path)?
+            (true, true)
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                std.sys.Stdio.eprintln("error: failed to remove '${ep}' during rollback: ${kind}")
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "rollback_restore_failed",
+                    message: "failed to remove newly created lockfile '${ep}' during rollback: ${kind}",
+                    hint: "remove '${ep}' manually or reset via version control",
+                })
+                (false, false)
+            }
+        }
+    }
+}
+
+/// Restores `package.blood` and all snapshotted `package.lock` files (checking symlink safety and
+/// concurrent modifications). Returns `(all_clean, any_file_restored)`.
+priv fn restore_manifest_and_locks(
+    manifest_path: str,
+    orig_manifest: [u8],
+    expected_manifest_after: Option<Vec<u8>>,
+    locks: [LockSnapshot],
+    expected_lock_after: Option<Vec<u8>>,
+    mut findings: Vec<bloodpool.core.Finding>,
+) -> (bool, bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let (m_ok, m_restored) = restore_one_file_safe(manifest_path, true, orig_manifest, expected_manifest_after, mut findings)
+    let all_ok = m_ok
+    let any_restored = m_restored
+    let no_exp: Option<Vec<u8>> = Option.None
+    for i in 0u64..locks.len() {
+        let snap = locks[i]
+        let (l_ok, l_restored) = if i == 0u64 {
+            restore_one_file_safe(snap.path, snap.existed, snap.bytes.view_of(), expected_lock_after, mut findings)
+        } else {
+            restore_one_file_safe(snap.path, snap.existed, snap.bytes.view_of(), no_exp, mut findings)
+        }
+        if !l_ok { all_ok = false }
+        if l_restored { any_restored = true }
+    }
+    (all_ok, any_restored)
+}
+
+priv fn urls_same_repo(a: str, b: str) -> bool {
+    if a == b { return true }
+    match (bloodpool.core.normalize_https_repo_url(a), bloodpool.core.normalize_https_repo_url(b)) {
+        (Option.Some(na), Option.Some(nb)) => na == nb
+        _ => false
+    }
+}
+
+priv fn check_dep_list_conflict(
+    deps: [bloodpool.core.DepInfo],
+    pkg_name: str,
+    target_url: str,
+    mut findings: Vec<bloodpool.core.Finding>,
+) -> bool {
+    let blocked = false
+    for dep in deps {
+        let diff_repo = target_url.len() > 0u64 && dep.url.len() > 0u64 && !urls_same_repo(dep.url, target_url)
+        if dep.name == pkg_name && diff_repo {
+            blocked = true
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "name_collision",
+                message: "dependency '${pkg_name}' is already declared from a different source ('${dep.url}')",
+                hint: "remove the conflicting dependency first or migrate to a two-segment `<scope>.<pkg>` name",
+            })
+        }
+        let prefix = "${dep.name}."
+        if pkg_name.starts_with(prefix) && diff_repo {
+            blocked = true
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "scope_locked_by_single_segment",
+                message: "existing single-segment dependency '${dep.name}' (${dep.url}) prevents adding '${pkg_name}' from '${target_url}'",
+                hint: "Blood requires all `${dep.name}.*` packages to share one repository URL when `${dep.name}` exists",
+            })
+        }
+        let rev_prefix = "${pkg_name}."
+        if dep.name.starts_with(rev_prefix) && diff_repo {
+            blocked = true
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "single_segment_locks_existing_scope",
+                message: "adding single-segment '${pkg_name}' (${target_url}) would conflict with existing '${dep.name}' (${dep.url})",
+                hint: "avoid single-segment dependencies when `<scope>.*` packages from other repositories are installed",
+            })
+        }
+    }
+    blocked
+}
+
+priv fn check_existing_name_conflict(
+    project: bloodpool.core.PackageInfo,
+    pkg_name: str,
+    target_url: str,
+    mut findings: Vec<bloodpool.core.Finding>,
+) -> bool {
+    let a = check_dep_list_conflict(project.deps.view_of(), pkg_name, target_url, mut findings)
+    let b = check_dep_list_conflict(project.test_deps.view_of(), pkg_name, target_url, mut findings)
+    a || b
+}
+
+priv fn empty_add_report(
+    args: AddArgs,
+    exit_code: u8,
+    code: str,
+    pkg_name: str,
+    lock_path: str,
+    findings: Vec<bloodpool.core.Finding>,
+) -> AddReport {
+    let err = first_error_detail(findings.view_of(), code, "bloodpool add failed")
+    AddReport {
+        schema_version: 1u64, ok: false, exit_code, error: err, code: code.clone(),
+        spec: args.spec.clone(), package_name: pkg_name.clone(), version: "", version_floor: "",
+        tree_hash: "", commit: "", lock_path: lock_path.clone(), dry_run: args.dry_run, rolled_back: false,
+        requires_human: false, caps_unrestricted: false, requested_caps: [], missing_caps: [],
+        requires_ffi: false, required_authority: [], required_grants: [], required_manifest_edits: [],
+        required_callbacks: [], grants_target: "", approval_argv: [], approval_command: "", authority_detail: "",
+        findings: findings.clone(),
+    }
+}
+
+/// Checks if a package name read from an untrusted manifest is structurally safe (no control chars,
+/// valid Blood package identifier grammar).
+priv fn is_valid_manifest_pkg_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 128u64 { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    !(bloodpool.core.validate_package_name(name) is .Invalid { .. }) || bloodpool.core.is_official_blood_package(name)
+}
+
+priv struct Exit3Ctx {
+    pub pkg_name: str
+    pub pkg_version: str
+    pub floor: str
+    pub tree_hash: str = ""
+    pub commit: str = ""
+    pub lock_path: str
+    pub grants_target: str
+    pub expected_manifest_rel: str
+    pub caps_unrestricted: bool
+    pub requested_caps: Vec<str>
+    pub base_requires_ffi: bool
+    pub rolled_back: bool
+    pub needs_recent: bool = false
+    pub pinned_spec: str = ""
+    pub cooldown_releases: Vec<CooldownEntry> = []
+}
+
+/// Builds a complete exit-3 `AddReport` from Blood's native `blood pkg add --json` output (falling
+/// back to UTF-8-safe text scanning if JSON decode fails). Preserves ALL direct + transitive
+/// `required_authority` items in ONE single approval wall, matching the active `(manifest, test_only, name)`
+/// edge and separating unrelated direct `Dep` edits from transitive `Grant` entries!
+priv fn build_exit3_report(
+    args: AddArgs,
+    ctx: Exit3Ctx,
+    add_out: std.sys.Output,
+    mut findings: Vec<bloodpool.core.Finding>,
+) -> AddReport {
+    let raw_full = raw_combined_output(add_out)
+    let required_items: Vec<RequiredAuthorityItem> = []
+    let grants: Vec<str> = []
+    let manifest_edits: Vec<str> = []
+    let direct_missing_caps: Vec<str> = []
+    let direct_cbs: Vec<str> = []
+    let all_cbs: Vec<str> = []
+    let direct_needs_ffi = false
+    let any_needs_ffi = ctx.base_requires_ffi
+
+    // 1. Primary path: decode Blood v0.0.26's complete native `--json` authority payload (zero truncation!).
+    let parsed_opt: Option<NativePkgAddJson> = try {
+        Option.Some(std.json.decode<NativePkgAddJson>(add_out.stdout.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let decoded_ok = match parsed_opt {
+        Option.Some(parsed) if parsed.required.len() > 0u64 => {
+            for item in parsed.required {
+                required_items.push(item.clone())
+                if item.allow_ffi { any_needs_ffi = true }
+                for cb in item.allow_callbacks {
+                    if !str_in_slice(all_cbs.view_of(), cb) { all_cbs.push(cb.clone()) }
+                }
+                if item.direct {
+                    // Match strictly by `(manifest, test_only, name)` so sibling workspace members or
+                    // opposite `deps`/`test_deps` edges are NEVER conflated with this `add` target!
+                    let name_matches = ctx.pkg_name.len() == 0u64 || item.name == ctx.pkg_name || item.name == args.spec
+                    let norm_item_manifest = clean_member_rel(item.manifest.replace("\\", "/"))
+                    let manifest_matches = item.manifest.len() == 0u64
+                        || norm_item_manifest == ctx.expected_manifest_rel
+                        || (ctx.expected_manifest_rel == "package.blood" && norm_item_manifest == "package.blood")
+                    let edge_matches = item.test_only == args.is_test
+                    if name_matches && manifest_matches && edge_matches {
+                        for c in item.caps {
+                            if !str_in_slice(args.caps.view_of(), c) && !str_in_slice(direct_missing_caps.view_of(), c) {
+                                direct_missing_caps.push(c.clone())
+                            }
+                        }
+                        if item.allow_ffi && !args.allow_ffi { direct_needs_ffi = true }
+                        for cb in item.allow_callbacks {
+                            if !str_in_slice(args.allow_callbacks.view_of(), cb) && !str_in_slice(direct_cbs.view_of(), cb) {
+                                direct_cbs.push(cb.clone())
+                            }
+                        }
+                    } else if item.snippet.len() > 0u64 {
+                        // Direct items carry `Dep { ... }` snippets (NOT `Grant { ... }`) — report against `item.manifest`!
+                        let edit_entry = if item.manifest.len() > 0u64 {
+                            "${item.manifest}: ${item.snippet}"
+                        } else {
+                            item.snippet.clone()
+                        }
+                        if !str_in_slice(manifest_edits.view_of(), edit_entry) {
+                            manifest_edits.push(edit_entry)
+                        }
+                    }
+                } else if item.snippet.len() > 0u64 && !str_in_slice(grants.view_of(), item.snippet) {
+                    grants.push(item.snippet.clone())
+                }
+            }
+            true
+        }
+        _ => false
+    }
+
+    // 2. Fallback path: pure byte-level scanning on FULL untruncated text (handles non-JSON wrappers!)
+    if !decoded_ok {
+        for g in extract_transitive_grants(raw_full) {
+            if !str_in_slice(grants.view_of(), g) { grants.push(g.clone()) }
+        }
+        for cb in extract_callback_flags(raw_full) {
+            if !str_in_slice(all_cbs.view_of(), cb) { all_cbs.push(cb.clone()) }
+            if !str_in_slice(args.allow_callbacks.view_of(), cb) && !str_in_slice(direct_cbs.view_of(), cb) {
+                direct_cbs.push(cb.clone())
+            }
+        }
+        for c in compute_missing_caps(extract_cap_flags(raw_full).view_of(), args.caps.view_of()) {
+            if !str_in_slice(direct_missing_caps.view_of(), c) { direct_missing_caps.push(c.clone()) }
+        }
+        if !args.allow_ffi && (direct_cbs.len() > 0u64 || raw_full.contains("--allow-ffi")) {
+            direct_needs_ffi = true
+            any_needs_ffi = true
+        }
+    }
+
+    let needs_cli_flags = direct_missing_caps.len() > 0u64 || direct_needs_ffi || direct_cbs.len() > 0u64 || ctx.needs_recent
+    let (app_argv, app_cmd) = build_approval_argv(
+        args,
+        ApprovalDelta {
+            missing_caps: direct_missing_caps.clone(),
+            needs_ffi: direct_needs_ffi,
+            missing_callbacks: direct_cbs.clone(),
+            needs_recent: ctx.needs_recent,
+            pinned_spec: ctx.pinned_spec.clone(),
+            pinned_hash: ctx.tree_hash.clone(),
+        },
+    )
+
+    let cd_note = if ctx.needs_recent {
+        " and confirm 24h cooldown override (`--allow-recent`)"
+    } else {
+        ""
+    }
+    let edit_note = if manifest_edits.len() > 0u64 {
+        " and update the ${manifest_edits.len()} direct `Dep` entry(s) listed in `required_manifest_edits`"
+    } else {
+        ""
+    }
+    let hint_msg = if grants.len() > 0u64 && needs_cli_flags {
+        "add the ${grants.len()} `Grant { ... }` entry(s) from `required_grants` to `grants: [...]` in ${ctx.grants_target}${edit_note}, then approve direct flags${cd_note} via: ${app_cmd}"
+    } else if grants.len() > 0u64 {
+        "add the ${grants.len()} `Grant { ... }` entry(s) from `required_grants` to `grants: [...]` in ${ctx.grants_target}${edit_note}, then re-run: ${app_cmd}"
+    } else if manifest_edits.len() > 0u64 {
+        "update the ${manifest_edits.len()} `Dep` entry(s) listed in `required_manifest_edits`, then re-run: ${app_cmd}"
+    } else {
+        "review the requested authority${cd_note} and approve explicitly via: ${app_cmd}"
+    }
+
+    // Push primary `authority_required` finding FIRST so top-level `code` and `error.code` ALWAYS match!
+    findings.push(bloodpool.core.Finding {
+        severity: "error",
+        code: "authority_required",
+        message: "explicit human approval required before adding '${ctx.pkg_name}' (Bloodpool never auto-grants capabilities, FFI, callbacks, transitive Grants, or 24h cooldown overrides)",
+        hint: hint_msg,
+    })
+
+    if ctx.needs_recent {
+        for ce in ctx.cooldown_releases {
+            let role = if ce.direct { "direct release" } else { "transitive dependency" }
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "release_in_cooldown",
+                message: "${role} '${ce.blood_name}@${ce.version}' is within its 24h post-publish cooldown (expires ${ce.cooldown_until_utc})",
+                hint: "wait until ${ce.cooldown_until_utc} or explicitly approve with `--allow-recent` on an exact pinned version",
+            })
+        }
+    }
+
+    let err = first_error_detail(findings.view_of(), "authority_required", "explicit human approval required")
+    let detail_str = if raw_full.len() <= MAX_AUTHORITY_DETAIL_BYTES {
+        raw_full
+    } else {
+        let cut = raw_full.floor_char_boundary(MAX_AUTHORITY_DETAIL_BYTES)
+        "${raw_full[0u64..cut]}\n... [raw text truncated; see complete structured `required_authority`]"
+    }
+
+    AddReport {
+        schema_version: 1u64,
+        ok: false,
+        exit_code: 3u8,
+        error: err,
+        code: "authority_required",
+        spec: args.spec.clone(),
+        package_name: ctx.pkg_name.clone(),
+        version: ctx.pkg_version.clone(),
+        version_floor: ctx.floor.clone(),
+        tree_hash: ctx.tree_hash.clone(),
+        commit: ctx.commit.clone(),
+        lock_path: ctx.lock_path.clone(),
+        dry_run: args.dry_run,
+        rolled_back: ctx.rolled_back,
+        requires_human: true,
+        caps_unrestricted: ctx.caps_unrestricted,
+        requested_caps: ctx.requested_caps.clone(),
+        missing_caps: direct_missing_caps,
+        requires_ffi: any_needs_ffi,
+        required_authority: required_items,
+        required_grants: grants,
+        required_manifest_edits: manifest_edits,
+        required_callbacks: all_cbs,
+        cooldown_releases: ctx.cooldown_releases.clone(),
+        grants_target: ctx.grants_target.clone(),
+        approval_argv: app_argv,
+        approval_command: app_cmd,
+        authority_detail: detail_str,
+        findings: findings.clone(),
+    }
+}
+
+/// Finds a release entry by exact SemVer inside a Sparse Index.
+priv fn find_release_by_ver_cli(releases: [SparseReleaseEntryCli], ver: str) -> Option<SparseReleaseEntryCli> {
+    for r in releases {
+        if r.version == ver { return Option.Some(r.clone()) }
+    }
+    Option.None
+}
+
+/// Selects the highest non-yanked release in `idx.releases`, preferring STABLE releases over
+/// prereleases (matching server `truth.blood` so unversioned `info` and `add` always choose the
+/// exact same candidate release!).
+pub fn pick_highest_nonyanked_release(idx: SparseIndexDocCli) -> Option<SparseReleaseEntryCli> {
+    let best_stable: Option<SparseReleaseEntryCli> = Option.None
+    let best_pre: Option<SparseReleaseEntryCli> = Option.None
+    for r in idx.releases {
+        if r.yanked || !bloodpool.core.is_valid_semver(r.version) { continue }
+        if !r.version.contains("-") {
+            match best_stable {
+                Option.None => best_stable = Option.Some(r.clone())
+                Option.Some(cur) => {
+                    if bloodpool.core.compare_semver(r.version, cur.version) > 0i64 {
+                        best_stable = Option.Some(r.clone())
+                    }
+                }
+            }
+        } else {
+            match best_pre {
+                Option.None => best_pre = Option.Some(r.clone())
+                Option.Some(cur) => {
+                    if bloodpool.core.compare_semver(r.version, cur.version) > 0i64 {
+                        best_pre = Option.Some(r.clone())
+                    }
+                }
+            }
+        }
+    }
+    if best_stable is Option.Some(_) { return best_stable }
+    best_pre
+}
+
+/// Strictly checks whether a candidate release is ALREADY pinned at the EXACT same immutable source
+/// identity and content digest `(name, version, normalized url, commit, hash, path)` in `package.lock`
+/// (preventing source-switch cooldown bypasses!).
+priv fn is_already_locked_exact(
+    locked_deps: [bloodpool.core.LockedDepInfo],
+    pkg_name: str,
+    rel: SparseReleaseEntryCli,
+) -> bool {
+    for ld in locked_deps {
+        if ld.name == pkg_name
+            && ld.version == rel.version
+            && ld.commit == rel.commit_sha
+            && ld.hash == rel.tree_hash
+            && clean_member_rel(ld.path) == clean_member_rel(rel.source_subpath)
+            && urls_same_repo(ld.url, rel.source_url)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether `ld` already existed identically in `existing_locked` (exact immutable match).
+priv fn locked_entry_unchanged(existing_locked: [bloodpool.core.LockedDepInfo], ld: bloodpool.core.LockedDepInfo) -> bool {
+    for prev in existing_locked {
+        if prev.name == ld.name
+            && prev.version == ld.version
+            && prev.commit == ld.commit
+            && prev.hash == ld.hash
+            && clean_member_rel(prev.path) == clean_member_rel(ld.path)
+            && urls_same_repo(prev.url, ld.url)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn upsert_cooldown_entry(mut list: Vec<CooldownEntry>, entry: CooldownEntry) {
+    for i in 0u64..list.len() {
+        if list[i].blood_name == entry.blood_name && list[i].version == entry.version {
+            if entry.cooldown_until_epoch > list[i].cooldown_until_epoch {
+                list[i] = entry.clone()
+            }
+            return
+        }
+    }
+    list.push(entry.clone())
+}
+
+/// Walks the newly resolved transitive `<scope>.<pkg>` dependency graph via registry `card.json` +
+/// `index.json` (STRICTLY fail-closed: depth/node caps, card vs index yank/hash/commit/cooldown
+/// cross-check on EVERY queued node, MVS floor >= `version_req`, and exact frozen-lock checks!).
+priv fn check_full_graph_cooldown_cli(
+    registry: str,
+    root_name: str,
+    root_rel: SparseReleaseEntryCli,
+    existing_locked: [bloodpool.core.LockedDepInfo],
+    now: i64,
+) -> (Vec<CooldownEntry>, Option<CliErrorDetail>) needs { RegistryHttp } {
+    let cooldowns: Vec<CooldownEntry> = []
+
+    // BFS over non-test transitive `<scope>.<pkg>` dependencies — carry full `SparseReleaseEntryCli`
+    // for EVERY queued node so EVERY card is cross-checked against its Sparse Index entry!
+    let visited: Vec<str> = ["${root_name}@${root_rel.version}"]
+    let queue_names: Vec<str> = [root_name.clone()]
+    let queue_rels: Vec<SparseReleaseEntryCli> = [root_rel.clone()]
+    let queue_depths: Vec<u64> = [0u64]
+    let head: u64 = 0u64
+
+    while head < queue_names.len() {
+        let cur_name = queue_names[head].clone()
+        let cur_rel = queue_rels[head].clone()
+        let cur_ver = cur_rel.version.clone()
+        let cur_depth = queue_depths[head]
+        head += 1u64
+        if cur_depth >= 8u64 {
+            return (cooldowns, Option.Some(CliErrorDetail {
+                code: "cooldown_check_failed",
+                message: "dependency graph depth exceeded fail-closed limit (8) at '${cur_name}@${cur_ver}'",
+                hint: "inspect transitive dependencies manually before installing",
+            }))
+        }
+
+        let (card_opt, card_err) = fetch_release_card_cli(registry, cur_name, cur_ver)
+        let Option.Some(card) = card_opt else {
+            let err = card_err ?? CliErrorDetail {
+                code: "cooldown_check_failed",
+                message: "failed to fetch release card for '${cur_name}@${cur_ver}' during full-graph cooldown check",
+                hint: "retry shortly when the registry is reachable",
+            }
+            return (cooldowns, Option.Some(CliErrorDetail {
+                code: "cooldown_check_failed",
+                message: "fail-closed cooldown check could not inspect '${cur_name}@${cur_ver}': ${err.message}",
+                hint: err.hint,
+            }))
+        }
+        // Check `card.yanked` AND cross-check `commit_sha`/`tree_hash` + `max(index, card)` cooldown for EVERY node!
+        if card.yanked {
+            let ycode = if cur_depth == 0u64 { "release_yanked" } else { "transitive_release_yanked" }
+            return (cooldowns, Option.Some(CliErrorDetail {
+                code: ycode,
+                message: "release '${cur_name}@${cur_ver}' is marked yanked in its release card and cannot be installed",
+                hint: "choose a non-yanked release via `bloodpool info ${cur_name}`",
+            }))
+        }
+        if card.commit_sha != cur_rel.commit_sha || card.tree_hash != cur_rel.tree_hash {
+            return (cooldowns, Option.Some(CliErrorDetail {
+                code: "card_index_mismatch",
+                message: "release card and Sparse Index disagree on commit/tree_hash for '${cur_name}@${cur_ver}'",
+                hint: "retry shortly or inspect ${registry}/p/${cur_name}/${cur_ver}",
+            }))
+        }
+        let max_cd = if card.cooldown_until_epoch > cur_rel.cooldown_until_epoch {
+            card.cooldown_until_epoch
+        } else {
+            cur_rel.cooldown_until_epoch
+        }
+        if max_cd > now && !is_already_locked_exact(existing_locked, cur_name, cur_rel) {
+            let utc = if max_cd == card.cooldown_until_epoch && card.cooldown_until_utc.len() > 0u64 {
+                card.cooldown_until_utc.clone()
+            } else if cur_rel.cooldown_until_utc.len() > 0u64 {
+                cur_rel.cooldown_until_utc.clone()
+            } else {
+                format_utc_epoch_cli(max_cd)
+            }
+            upsert_cooldown_entry(mut cooldowns, CooldownEntry {
+                blood_name: cur_name.clone(),
+                version: cur_ver.clone(),
+                cooldown_until_epoch: max_cd,
+                cooldown_until_utc: utc,
+                direct: cur_depth == 0u64,
+            })
+        }
+
+        for dep in card.deps {
+            if dep.is_test_dep { continue }
+            if bloodpool.core.is_official_blood_package(dep.dep_name) { continue }
+            if !(bloodpool.core.validate_package_name(dep.dep_name) is .ValidTwoSegment { .. }) { continue }
+
+            let (didx_opt, didx_err) = fetch_sparse_index_cli(registry, dep.dep_name)
+            match didx_opt {
+                Option.None => {
+                    let is_not_found = match didx_err {
+                        Option.Some(e) if e.code == "package_not_found" => true
+                        _ => false
+                    }
+                    if !is_not_found {
+                        let e = didx_err ?? CliErrorDetail { code: "cooldown_check_failed", message: "network error", hint: "retry shortly" }
+                        return (cooldowns, Option.Some(CliErrorDetail {
+                            code: "cooldown_check_failed",
+                            message: "fail-closed cooldown check failed for transitive dependency '${dep.dep_name}': ${e.message}",
+                            hint: e.hint,
+                        }))
+                    }
+                    continue
+                }
+                Option.Some(didx) => {
+                    // Treat `dep.version_req` as an MVS floor: evaluate ALL releases `>= version_req`
+                    // (checking highest non-yanked release >= floor AND rejecting if all matching releases are yanked!).
+                    let candidates: Vec<SparseReleaseEntryCli> = []
+                    let saw_yanked_match = false
+                    for cand in didx.releases {
+                        if !bloodpool.core.is_valid_semver(cand.version) { continue }
+                        let ge_floor = dep.version_req.len() == 0u64
+                            || !bloodpool.core.is_valid_semver(dep.version_req)
+                            || bloodpool.core.compare_semver(cand.version, dep.version_req) >= 0i64
+                        if !ge_floor { continue }
+                        if cand.yanked {
+                            if cand.version == dep.version_req { saw_yanked_match = true }
+                            continue
+                        }
+                        candidates.push(cand.clone())
+                    }
+                    if candidates.len() == 0u64 {
+                        if saw_yanked_match || didx.all_yanked {
+                            return (cooldowns, Option.Some(CliErrorDetail {
+                                code: "transitive_release_yanked",
+                                message: "transitive dependency '${dep.dep_name}' (floor '${dep.version_req}') has only yanked releases and cannot be installed",
+                                hint: "wait for '${cur_name}' to publish a release updating '${dep.dep_name}'",
+                            }))
+                        }
+                        return (cooldowns, Option.Some(CliErrorDetail {
+                            code: "cooldown_check_failed",
+                            message: "fail-closed cooldown check could not resolve an eligible release for transitive dependency '${dep.dep_name}' (floor '${dep.version_req}')",
+                            hint: "inspect `bloodpool info ${dep.dep_name}`",
+                        }))
+                    }
+                    // Exact MVS semantics: when `dep.version_req` is valid SemVer, select the MINIMUM
+                    // non-yanked release `>= version_req` (matching Blood's MVS solver!); when no floor
+                    // is given, fall back to highest non-yanked stable release!
+                    let best_opt: Option<SparseReleaseEntryCli> = Option.None
+                    let use_mvs_min = dep.version_req.len() > 0u64 && bloodpool.core.is_valid_semver(dep.version_req)
+                    for cand in candidates {
+                        match best_opt {
+                            Option.None => best_opt = Option.Some(cand.clone())
+                            Option.Some(cur_b) => {
+                                let cand_stable = !cand.version.contains("-")
+                                let cur_stable = !cur_b.version.contains("-")
+                                let better = if use_mvs_min {
+                                    (cand_stable && !cur_stable)
+                                        || (cand_stable == cur_stable && bloodpool.core.compare_semver(cand.version, cur_b.version) < 0i64)
+                                } else {
+                                    (cand_stable && !cur_stable)
+                                        || (cand_stable == cur_stable && bloodpool.core.compare_semver(cand.version, cur_b.version) > 0i64)
+                                }
+                                if better {
+                                    best_opt = Option.Some(cand.clone())
+                                }
+                            }
+                        }
+                    }
+                    let Option.Some(drel) = best_opt else {
+                        return (cooldowns, Option.Some(CliErrorDetail {
+                            code: "cooldown_check_failed",
+                            message: "failed to select candidate release for transitive dependency '${dep.dep_name}'",
+                            hint: "inspect `bloodpool info ${dep.dep_name}`",
+                        }))
+                    }
+                    let vkey = "${dep.dep_name}@${drel.version}"
+                    if str_in_slice(visited.view_of(), vkey) { continue }
+                    if visited.len() >= 64u64 {
+                        return (cooldowns, Option.Some(CliErrorDetail {
+                            code: "cooldown_check_failed",
+                            message: "transitive dependency graph exceeded fail-closed node limit (64) at '${vkey}'",
+                            hint: "inspect large transitive dependency tree manually before installing",
+                        }))
+                    }
+                    visited.push(vkey)
+                    queue_names.push(dep.dep_name.clone())
+                    queue_rels.push(drel)
+                    queue_depths.push(cur_depth + 1u64)
+                }
+            }
+        }
+    }
+    (cooldowns, Option.None)
+}
+
+/// Post-install authoritative verification of EVERY `<scope>.<pkg>` entry in `package.lock`:
+/// - Unchanged frozen entries STILL verify against the Sparse Index so security takedowns are NEVER
+///   exempted (exempting ONLY cooldown & non-takedown yank per `docs/ux-ax-user-stories.md` §1.5)!
+/// - Newly added/changed entries verify BOTH Sparse Index `(version, commit, hash, url, subpath)`
+///   AND live `card.json` (`card.yanked`, `commit_sha`/`tree_hash`, and `max(index, card)` cooldown)!
+priv fn verify_resolved_lock_entries_cli(
+    registry: str,
+    root_name: str,
+    new_locked: [bloodpool.core.LockedDepInfo],
+    existing_locked: [bloodpool.core.LockedDepInfo],
+    now: i64,
+) -> (Vec<CooldownEntry>, Option<CliErrorDetail>) needs { RegistryHttp } {
+    let recent: Vec<CooldownEntry> = []
+    for ld in new_locked {
+        if ld.name == root_name { continue }
+        if bloodpool.core.is_official_blood_package(ld.name) { continue }
+        if !(bloodpool.core.validate_package_name(ld.name) is .ValidTwoSegment { .. }) { continue }
+        let is_frozen = locked_entry_unchanged(existing_locked, ld)
+
+        let (didx_opt, didx_err) = fetch_sparse_index_cli(registry, ld.name)
+        match didx_opt {
+            Option.None => {
+                let is_not_found = match didx_err {
+                    Option.Some(e) if e.code == "package_not_found" => true
+                    _ => false
+                }
+                if !is_not_found {
+                    let e = didx_err ?? CliErrorDetail { code: "cooldown_check_failed", message: "network error", hint: "retry shortly" }
+                    return (recent, Option.Some(CliErrorDetail {
+                        code: "cooldown_check_failed",
+                        message: "fail-closed post-resolve verification failed for '${ld.name}@${ld.version}': ${e.message}",
+                        hint: e.hint,
+                    }))
+                }
+                continue
+            }
+            Option.Some(didx) => {
+                // Strict supply-chain integrity (for BOTH new AND frozen entries — catches takedowns & moved tags!):
+                let matched_opt: Option<SparseReleaseEntryCli> = Option.None
+                for r in didx.releases {
+                    if r.version == ld.version
+                        && ld.commit.len() > 0u64 && r.commit_sha == ld.commit
+                        && ld.hash.len() > 0u64 && r.tree_hash == ld.hash
+                        && clean_member_rel(r.source_subpath) == clean_member_rel(ld.path)
+                        && urls_same_repo(r.source_url, ld.url)
+                    {
+                        matched_opt = Option.Some(r.clone())
+                        break
+                    }
+                }
+                let Option.Some(mrel) = matched_opt else {
+                    return (recent, Option.Some(CliErrorDetail {
+                        code: "transitive_integrity_mismatch",
+                        message: "resolved transitive dependency '${ld.name}@${ld.version}' (${ld.commit}, ${ld.hash}) is missing from or disagrees with ${registry}'s Sparse Index (taken down or moved tag; rolled back)",
+                        hint: "inspect `bloodpool info ${ld.name}` for security takedowns or advisories",
+                    }))
+                }
+                // Frozen unchanged entries are confirmed non-taken-down above and are exempt from cooldown/yank!
+                if is_frozen { continue }
+
+                // Newly resolved transitive entry: ALSO cross-check live `card.json` (written BEFORE index!)
+                let (card_opt, card_err) = fetch_release_card_cli(registry, ld.name, mrel.version)
+                let Option.Some(card) = card_opt else {
+                    let ce = card_err ?? CliErrorDetail { code: "cooldown_check_failed", message: "card fetch failed", hint: "retry shortly" }
+                    return (recent, Option.Some(CliErrorDetail {
+                        code: "cooldown_check_failed",
+                        message: "fail-closed post-resolve card check failed for '${ld.name}@${mrel.version}': ${ce.message}",
+                        hint: ce.hint,
+                    }))
+                }
+                if card.commit_sha != mrel.commit_sha || card.tree_hash != mrel.tree_hash {
+                    return (recent, Option.Some(CliErrorDetail {
+                        code: "card_index_mismatch",
+                        message: "release card and Sparse Index disagree on commit/tree_hash for '${ld.name}@${mrel.version}' (rolled back)",
+                        hint: "retry shortly or inspect ${registry}/p/${ld.name}/${mrel.version}",
+                    }))
+                }
+                if mrel.yanked || card.yanked {
+                    return (recent, Option.Some(CliErrorDetail {
+                        code: "transitive_release_yanked",
+                        message: "native solver resolved yanked transitive dependency '${ld.name}@${mrel.version}' (rolled back)",
+                        hint: "wait for upstream dependency update before installing",
+                    }))
+                }
+                let eff_cd = if card.cooldown_until_epoch > mrel.cooldown_until_epoch {
+                    card.cooldown_until_epoch
+                } else {
+                    mrel.cooldown_until_epoch
+                }
+                if eff_cd > now {
+                    let utc = if eff_cd == card.cooldown_until_epoch && card.cooldown_until_utc.len() > 0u64 {
+                        card.cooldown_until_utc.clone()
+                    } else if mrel.cooldown_until_utc.len() > 0u64 {
+                        mrel.cooldown_until_utc.clone()
+                    } else {
+                        format_utc_epoch_cli(eff_cd)
+                    }
+                    recent.push(CooldownEntry {
+                        blood_name: ld.name.clone(),
+                        version: mrel.version.clone(),
+                        cooldown_until_epoch: eff_cd,
+                        cooldown_until_utc: utc,
+                        direct: false,
+                    })
+                }
+            }
+        }
+    }
+    (recent, Option.None)
+}
+
+/// Runs `bloodpool add` with universal `parse_target` dispatch, registry Sparse Index + full-graph
+/// 24h cooldown fail-closed verification, native `blood pkg add --json` / `--dry-run --json`
+/// single-wall authority + cooldown consent gate (exit 3 + `approval_argv` + `requires_human: true`),
+/// symlink-safe & concurrent-modification-safe workspace-root `package.lock` rollback, strict
+/// subprocess env allowlist, mandatory `blake3:` / commit SHA / name cross-check, and lossless
+/// `Dep.version` floor patching.
+pub fn run_add(args: AddArgs) -> AddReport needs {
+    RegistryHttp, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let blood_bin = std.sys.Env.var("BLOOD_BIN") ?? "blood"
+    let findings: Vec<bloodpool.core.Finding> = []
+
+    // Blood v0.0.26 `blood pkg add` strictly disallows `http://` Git remotes — fail fast BEFORE any HTTP I/O!
+    if args.target_parsed is bloodpool.core.ParsedTarget.RemoteVcs { is_insecure_http: true, .. } {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "insecure_http_unsupported_by_toolchain",
+            message: "Blood v0.0.26 `blood pkg add` only accepts `https://` Git remotes; plain `http://` cannot be installed natively",
+            hint: "switch the repository URL to `https://`",
+        })
+        return empty_add_report(args, 1u8, "insecure_http_unsupported_by_toolchain", args.name, "", findings)
+    }
+
+    let cwd_resolved = std.sys.Fs.resolve(".")?
+    let manifest_path = path_join(cwd_resolved, "package.blood")
+    let lock_path = find_effective_lock_path(cwd_resolved)
+    let ws_root_opt = find_workspace_root_for(cwd_resolved)
+    let grants_target = match ws_root_opt {
+        Option.Some(ws) => path_join(ws, "workspace.blood")
+        Option.None => manifest_path.clone()
+    }
+    let expected_manifest_rel = match ws_root_opt {
+        Option.Some(ws) => clean_member_rel(std.path.relative_in(std.path.host_flavor(), ws, manifest_path).replace("\\", "/"))
+        Option.None => "package.blood"
+    }
+    verbose_log(args.global, "effective lockfile: ${lock_path} (grants target: ${grants_target})")
+
+    if !std.sys.Fs.exists(manifest_path)? {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "no_project_manifest",
+            message: "no package.blood found in current directory",
+            hint: "run `bloodpool add` inside a Blood package directory (or create one with `blood new`)",
+        })
+        return empty_add_report(args, 1u8, "no_project_manifest", "", lock_path, findings)
+    }
+
+    // Refuse symlink / non-regular project manifest or lockfile before touching anything!
+    if !is_regular_package_marker(manifest_path)? {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "non_regular_project_file",
+            message: "'${manifest_path}' is not a regular file (symlinks/directories are refused for atomic rollback safety)",
+            hint: "replace symlinked package.blood with a regular file",
+        })
+        return empty_add_report(args, 1u8, "non_regular_project_file", "", lock_path, findings)
+    }
+    let Option.Some(lock_snap) = snapshot_regular_lockfile(lock_path)? else {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "non_regular_project_file",
+            message: "'${lock_path}' is not a regular file (symlinks/directories are refused for atomic rollback safety)",
+            hint: "replace symlinked package.lock with a regular file",
+        })
+        return empty_add_report(args, 1u8, "non_regular_project_file", "", lock_path, findings)
+    }
+
+    // Reject self-dependency and missing/invalid local target BEFORE touching any files!
+    if args.target_parsed is bloodpool.core.ParsedTarget.LocalPath { path } {
+        let target_resolved = try { std.sys.Fs.resolve(path)? } catch {
+            std.sys.IoError { kind, path: ep } => {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "local_target_not_found",
+                    message: "cannot resolve local dependency '${ep}': ${kind}",
+                    hint: "verify the local package directory exists",
+                })
+                return empty_add_report(args, 1u8, "local_target_not_found", "", lock_path, findings)
+            }
+        }
+        if target_resolved == cwd_resolved {
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "self_dependency",
+                message: "cannot add current package ('${cwd_resolved}') as a dependency of itself",
+                hint: "pass a different local package path such as `../other_pkg`",
+            })
+            return empty_add_report(args, 2u8, "self_dependency", "", lock_path, findings)
+        }
+        let target_manifest_raw = path_join(target_resolved, "package.blood")
+        let target_manifest_ok = try { is_regular_package_marker(target_manifest_raw)? } catch { std.sys.IoError { .. } => false }
+        if !target_manifest_ok {
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "missing_target_manifest",
+                message: "no regular package.blood found in local target '${target_resolved}'",
+                hint: "pass a directory containing a valid regular `package.blood` file",
+            })
+            return empty_add_report(args, 1u8, "missing_target_manifest", "", lock_path, findings)
+        }
+    }
+
+    let orig_manifest_bytes = std.sys.Fs.read(manifest_path)?
+    let existing_locked: Vec<bloodpool.core.LockedDepInfo> = if lock_snap.existed {
+        bloodpool.core.parse_package_lock(std.text.from_utf8_lossy(lock_snap.bytes.view_of()))
+    } else {
+        []
+    }
+    let lock_snaps: Vec<LockSnapshot> = [lock_snap]
+    let orig_manifest_text = std.text.from_utf8_lossy(orig_manifest_bytes.view_of())
+    let project_info = bloodpool.core.parse_package_manifest(orig_manifest_text)
+
+    let pkg_name = args.name.clone()
+    let pkg_version = ""
+    let requested_caps: Vec<str> = []
+    let requires_ffi = false
+    let caps_unrestricted = false
+    let target_url = ""
+    let remote_ref = ""
+    let remote_is_sha = false
+    let is_remote = false
+    let eff_subpath = args.subpath.clone()
+    let eff_expected_hash = args.expected_hash.clone()
+    let expected_commit_sha = ""
+    let needs_recent_approval = false
+    let pinned_spec = ""
+    let cooldown_releases: Vec<CooldownEntry> = []
+
+    let scratch = make_scratch_dir_named("add")?
+    defer remove_tree_best_effort(scratch)
+    let git_env = Option.Some(git_env_allowlisted())
+
+    match args.target_parsed {
+        bloodpool.core.ParsedTarget.RegistryPkg { blood_name, version: ver_opt, .. } => {
+            if args.name.len() > 0u64 && args.name != blood_name {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "registry_name_mismatch",
+                    message: "cannot override registry package '${blood_name}' with `--name ${args.name}`",
+                    hint: "remove `--name` when installing a canonical registry package",
+                })
+                return empty_add_report(args, 2u8, "registry_name_mismatch", blood_name, lock_path, findings)
+            }
+            let reg = args.global.registry.clone()
+            verbose_log(args.global, "fetching Sparse Index for ${blood_name} from ${reg}")
+            let (idx_opt, idx_err) = fetch_sparse_index_cli(reg, blood_name)
+            let Option.Some(idx) = idx_opt else {
+                let err = idx_err ?? CliErrorDetail { code: "registry_error", message: "failed to fetch Sparse Index", hint: "" }
+                findings.push(bloodpool.core.Finding { severity: "error", code: err.code.clone(), message: err.message.clone(), hint: err.hint.clone() })
+                return empty_add_report(args, 1u8, err.code, blood_name, lock_path, findings)
+            }
+
+            let sel_opt: Option<SparseReleaseEntryCli> = match ver_opt {
+                Option.Some(pinned) => find_release_by_ver_cli(idx.releases.view_of(), pinned)
+                Option.None => match idx.recommended_version {
+                    Option.Some(rv) => find_release_by_ver_cli(idx.releases.view_of(), rv)
+                    Option.None => pick_highest_nonyanked_release(idx)
+                }
+            }
+            let Option.Some(rel) = sel_opt else {
+                let (ecode, emsg, ehint): (str, str, str) = match ver_opt {
+                    Option.Some(v) => ("version_not_found", "version '${v}' of '${blood_name}' was not found on ${reg}", "run `bloodpool info ${blood_name}` to list published versions")
+                    Option.None => if idx.all_yanked {
+                        ("all_versions_yanked", "every published release of '${blood_name}' has been yanked", "inspect `bloodpool info ${blood_name}` for advisories")
+                    } else {
+                        ("no_installable_version", "package '${blood_name}' has no installable releases on ${reg}", "inspect `bloodpool info ${blood_name}`")
+                    }
+                }
+                findings.push(bloodpool.core.Finding { severity: "error", code: ecode.clone(), message: emsg, hint: ehint })
+                return empty_add_report(args, 1u8, ecode, blood_name, lock_path, findings)
+            }
+
+            // Yanked hard-fail (NEVER installable even with `--allow-recent`!)
+            if rel.yanked {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "release_yanked",
+                    message: "release '${blood_name}@${rel.version}' has been yanked and cannot be installed",
+                    hint: "choose a non-yanked release via `bloodpool info ${blood_name}`",
+                })
+                return empty_add_report(args, 1u8, "release_yanked", blood_name, lock_path, findings)
+            }
+
+            // Mandatory registry metadata integrity cross-checks (canonical portless public HTTPS URL +
+            // public DNS check, 40/64-char SHA, lowercase blake3, confined subpath!)
+            let valid_source_url = validate_public_https_repo_url_cli(rel.source_url)
+            if rel.blood_name != blood_name
+                || (valid_source_url is Option.None)
+                || !is_commit_sha(rel.commit_sha)
+                || !is_valid_lowercase_blake3(rel.tree_hash)
+                || (rel.source_subpath.len() > 0u64 && !is_confined_rel_subpath(rel.source_subpath))
+            {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "invalid_registry_release_metadata",
+                    message: "registry release '${blood_name}@${rel.version}' has invalid or non-public source URL, commit SHA, blake3 hash, or subpath",
+                    hint: "refusing untrusted/private/malformed Sparse Index entry",
+                })
+                return empty_add_report(args, 1u8, "invalid_registry_release_metadata", blood_name, lock_path, findings)
+            }
+            if args.expected_hash.len() > 0u64 && args.expected_hash != rel.tree_hash {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "hash_mismatch",
+                    message: "registry tree hash '${rel.tree_hash}' for '${blood_name}@${rel.version}' does not match `--hash ${args.expected_hash}`",
+                    hint: "verify the expected digest on ${reg}/p/${blood_name}/${rel.version}",
+                })
+                return empty_add_report(args, 1u8, "hash_mismatch", blood_name, lock_path, findings)
+            }
+
+            // Full-graph 24h cooldown verification across direct + newly resolved transitive registry deps (fail-closed!)
+            let now = now_unix_secs_cli()
+            let (cd_list, cd_fatal) = check_full_graph_cooldown_cli(reg, blood_name, rel, existing_locked.view_of(), now)
+            if cd_fatal is Option.Some(ferr) {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: ferr.code.clone(),
+                    message: ferr.message.clone(),
+                    hint: ferr.hint.clone(),
+                })
+                return empty_add_report(args, 1u8, ferr.code, blood_name, lock_path, findings)
+            }
+            cooldown_releases = cd_list
+            if cooldown_releases.len() > 0u64 {
+                let explicitly_pinned = ver_opt is Option.Some(_)
+                if !(args.allow_recent && explicitly_pinned) {
+                    needs_recent_approval = true
+                }
+            }
+
+            is_remote = true
+            pkg_name = blood_name.clone()
+            pkg_version = rel.version.clone()
+            pinned_spec = "${blood_name}@${rel.version}"
+            target_url = rel.source_url.clone()
+            remote_ref = rel.commit_sha.clone()
+            remote_is_sha = true
+            eff_subpath = rel.source_subpath.clone()
+            eff_expected_hash = rel.tree_hash.clone()
+            expected_commit_sha = rel.commit_sha.clone()
+            requested_caps = rel.caps.clone()
+            requires_ffi = rel.has_ffi || rel.required_authority.allow_ffi
+            caps_unrestricted = rel.required_authority.caps_unrestricted
+            if caps_unrestricted {
+                findings.push(bloodpool.core.Finding {
+                    severity: "warning",
+                    code: "unbounded_caps",
+                    message: "package '${pkg_name}@${pkg_version}' omits `caps:` in package.blood (Unrestricted)",
+                    hint: "review its source code carefully before granting any capabilities",
+                })
+            }
+        }
+        bloodpool.core.ParsedTarget.OfficialBloodPkg { name: off_name } => {
+            pkg_name = off_name.clone()
+        }
+        bloodpool.core.ParsedTarget.LocalPath { path } => {
+            let local_m = read_text_opt(path_join(path, "package.blood"))
+            let Option.Some(mtxt) = local_m else {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "unreadable_target_manifest",
+                    message: "cannot read UTF-8 package.blood from local target '${path}'",
+                    hint: "ensure target package.blood is readable UTF-8",
+                })
+                return empty_add_report(args, 1u8, "unreadable_target_manifest", pkg_name, lock_path, findings)
+            }
+            let rinfo = bloodpool.core.parse_package_manifest(mtxt)
+            if pkg_name.len() == 0u64 { pkg_name = rinfo.name.clone() }
+            if !is_valid_manifest_pkg_name(pkg_name) {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "invalid_target_manifest_name",
+                    message: "target manifest declares an invalid Package.name",
+                    hint: "inspect the target package.blood before installing",
+                })
+                return empty_add_report(args, 1u8, "invalid_target_manifest_name", "", lock_path, findings)
+            }
+            pkg_version = rinfo.version.clone()
+            requested_caps = rinfo.caps.clone()
+            requires_ffi = rinfo.has_ffi
+            caps_unrestricted = !rinfo.has_caps
+            if caps_unrestricted {
+                findings.push(bloodpool.core.Finding {
+                    severity: "warning",
+                    code: "unbounded_caps",
+                    message: "package '${pkg_name}' omits `caps:` in package.blood (Unrestricted)",
+                    hint: "review its source code carefully before granting any capabilities",
+                })
+            }
+        }
+        bloodpool.core.ParsedTarget.RemoteVcs { url, ref_name, .. } => {
+            is_remote = true
+            target_url = url.clone()
+            remote_ref = if args.rev.len() > 0u64 {
+                args.rev.clone()
+            } else if args.tag.len() > 0u64 {
+                args.tag.clone()
+            } else {
+                ref_name.clone()
+            }
+            remote_is_sha = args.rev.len() > 0u64 || (args.tag.len() == 0u64 && is_commit_sha(remote_ref))
+            if remote_ref.len() == 0u64 {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "missing_ref",
+                    message: "remote package '${args.spec}' must pin a tag or commit SHA",
+                    hint: "append `@v0.1.0`, or pass `--tag v0.1.0` / `--rev <sha>`",
+                })
+                return empty_add_report(args, 2u8, "missing_ref", pkg_name, lock_path, findings)
+            }
+            verbose_log(args.global, "fetching remote manifest for ${target_url} @ ${remote_ref}")
+            let repo_dir = path_join(scratch, "inspect")
+            let clone_out = fetch_pinned_git_ref(repo_dir, target_url, remote_ref, remote_is_sha, git_env)?
+            if exit_code_of(clone_out.status) != 0u8 {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "git_clone_failed",
+                    message: "failed to inspect '${target_url}' at '${remote_ref}': ${first_nonempty_output(clone_out)}",
+                    hint: "verify the repository URL and exact tag/commit exist",
+                })
+                return empty_add_report(args, 1u8, "git_clone_failed", pkg_name, lock_path, findings)
+            }
+            let resolved_repo = std.sys.Fs.resolve(repo_dir)?
+            let raw_pkg_dir = if args.subpath.len() > 0u64 { path_join(resolved_repo, args.subpath) } else { resolved_repo.clone() }
+            let pkg_dir = std.sys.Fs.resolve(raw_pkg_dir)?
+            if !path_within_root(pkg_dir, resolved_repo) {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "subpath_escapes_root",
+                    message: "resolved `--path` '${args.subpath}' escapes cloned repository root",
+                    hint: "do not follow symlinks outside the repository",
+                })
+                return empty_add_report(args, 1u8, "subpath_escapes_root", pkg_name, lock_path, findings)
+            }
+            let remote_m_raw = path_join(pkg_dir, "package.blood")
+            let remote_m_reg = try { is_regular_package_marker(remote_m_raw)? } catch { std.sys.IoError { .. } => false }
+            let remote_m_res = std.sys.Fs.resolve(remote_m_raw)?
+            if !remote_m_reg || !path_within_root(remote_m_res, pkg_dir) {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "missing_target_manifest",
+                    message: "no regular package.blood found at '${target_url}' (${remote_ref})",
+                    hint: "verify `--path` points to a directory containing a regular `package.blood` file",
+                })
+                return empty_add_report(args, 1u8, "missing_target_manifest", pkg_name, lock_path, findings)
+            }
+            let Option.Some(mtxt) = read_text_opt(remote_m_res) else {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "unreadable_target_manifest",
+                    message: "target package.blood at '${target_url}' (${remote_ref}) is not valid UTF-8",
+                    hint: "fix package.blood encoding in the upstream repository",
+                })
+                return empty_add_report(args, 1u8, "unreadable_target_manifest", pkg_name, lock_path, findings)
+            }
+            let rinfo = bloodpool.core.parse_package_manifest(mtxt)
+            if pkg_name.len() == 0u64 { pkg_name = rinfo.name.clone() }
+            if !is_valid_manifest_pkg_name(pkg_name) {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "invalid_target_manifest_name",
+                    message: "remote manifest declares an invalid Package.name",
+                    hint: "inspect the upstream package.blood or pass a valid `--name`",
+                })
+                return empty_add_report(args, 1u8, "invalid_target_manifest_name", "", lock_path, findings)
+            }
+            pkg_version = rinfo.version.clone()
+            requested_caps = rinfo.caps.clone()
+            requires_ffi = rinfo.has_ffi
+            caps_unrestricted = !rinfo.has_caps
+
+            if caps_unrestricted {
+                findings.push(bloodpool.core.Finding {
+                    severity: "warning",
+                    code: "unbounded_caps",
+                    message: "package '${pkg_name}' omits `caps:` in package.blood (Unrestricted)",
+                    hint: "review its source code carefully before granting any capabilities",
+                })
+            }
+            if bloodpool.core.validate_package_name(pkg_name) is .LegacySingleSegment { .. } {
+                findings.push(bloodpool.core.Finding {
+                    severity: "warning",
+                    code: "single_segment_name",
+                    message: "package '${pkg_name}' uses a legacy single-segment name and may collide with other packages named '${pkg_name}'",
+                    hint: "prefer `<scope>.<pkg>` packages when available",
+                })
+            }
+        }
+        _ => ()
+    }
+
+    // Check direct conflicts with existing project dependencies (with normalized repo URL comparison!)
+    if pkg_name.len() > 0u64 && check_existing_name_conflict(project_info, pkg_name, target_url, mut findings) {
+        return empty_add_report(args, 1u8, "name_collision", pkg_name, lock_path, findings)
+    }
+
+    let floor = if args.version_floor.len() > 0u64 { args.version_floor.clone() } else { pkg_version.clone() }
+
+    // Build native `blood pkg add --json` command:
+    // - Runs with `--dry-run` whenever `args.dry_run || needs_recent_approval` so BOTH capability
+    //   requirements AND 24h cooldown surface in ONE single exit-3 consent stop without touching files!
+    let effective_dry_run = args.dry_run || needs_recent_approval
+    let add_cmd: Vec<str> = ["pkg", "add", "--json"]
+    if effective_dry_run { add_cmd.push("--dry-run") }
+    match args.target_parsed {
+        bloodpool.core.ParsedTarget.RegistryPkg { .. } => {
+            add_cmd.push(target_url.clone())
+            add_cmd.push("--name")
+            add_cmd.push(pkg_name.clone())
+            add_cmd.push("--rev")
+            add_cmd.push(remote_ref.clone())
+        }
+        bloodpool.core.ParsedTarget.RemoteVcs { .. } => {
+            add_cmd.push(target_url.clone())
+            if pkg_name.len() > 0u64 {
+                add_cmd.push("--name")
+                add_cmd.push(pkg_name.clone())
+            }
+            if remote_is_sha {
+                add_cmd.push("--rev")
+                add_cmd.push(remote_ref.clone())
+            } else {
+                add_cmd.push("--tag")
+                add_cmd.push(remote_ref.clone())
+            }
+        }
+        bloodpool.core.ParsedTarget.OfficialBloodPkg { name: off_name } => {
+            add_cmd.push(off_name.clone())
+        }
+        bloodpool.core.ParsedTarget.LocalPath { path } => {
+            add_cmd.push(path.clone())
+            if pkg_name.len() > 0u64 {
+                add_cmd.push("--name")
+                add_cmd.push(pkg_name.clone())
+            }
+        }
+        _ => ()
+    }
+    if eff_subpath.len() > 0u64 {
+        add_cmd.push("--path")
+        add_cmd.push(eff_subpath.clone())
+    }
+    if eff_expected_hash.len() > 0u64 {
+        add_cmd.push("--hash")
+        add_cmd.push(eff_expected_hash.clone())
+    }
+    if args.is_test { add_cmd.push("--test") }
+    for cap in args.caps {
+        add_cmd.push("--caps")
+        add_cmd.push(cap.clone())
+    }
+    if args.allow_ffi { add_cmd.push("--allow-ffi") }
+    for cb in args.allow_callbacks {
+        add_cmd.push("--allow-callback")
+        add_cmd.push(cb.clone())
+    }
+
+    let env_keys: [str; 1] = ["BLOOD_TOOLCHAIN"]
+    let env_vals: [str; 1] = ["local"]
+    let child_env = Option.Some(child_env_allowlisted(env_keys, env_vals))
+
+    // Before mutating project files on a live install, verify BOTH manifest AND effective lockfile
+    // were NOT modified concurrently during network I/O (kind, existence, and exact bytes)!
+    if !effective_dry_run {
+        let pre_add_bytes = std.sys.Fs.read(manifest_path)?
+        if !bytes_equal(pre_add_bytes.view_of(), orig_manifest_bytes.view_of()) {
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "concurrent_manifest_modification",
+                message: "'${manifest_path}' was modified concurrently while resolving '${pkg_name}'; aborting without modifying project files",
+                hint: "re-run `bloodpool add` once your edits to package.blood are complete",
+            })
+            return empty_add_report(args, 1u8, "concurrent_manifest_modification", pkg_name, lock_path, findings)
+        }
+        let lock_kind_ok = try { verify_regular_or_absent(lock_path)? } catch { std.sys.IoError { .. } => false }
+        let cur_lock_exists = try { is_regular_package_marker(lock_path)? } catch { std.sys.IoError { .. } => false }
+        let lock_unchanged = if !lock_kind_ok || cur_lock_exists != lock_snaps[0u64].existed {
+            false
+        } else if cur_lock_exists {
+            let cur_lb = std.sys.Fs.read(lock_path)?
+            bytes_equal(cur_lb.view_of(), lock_snaps[0u64].bytes.view_of())
+        } else {
+            true
+        }
+        if !lock_unchanged {
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "concurrent_lockfile_modification",
+                message: "'${lock_path}' was modified concurrently while resolving '${pkg_name}'; aborting without modifying project files",
+                hint: "re-run `bloodpool add` once concurrent package operations finish",
+            })
+            return empty_add_report(args, 1u8, "concurrent_lockfile_modification", pkg_name, lock_path, findings)
+        }
+    }
+
+    verbose_log(args.global, "invoking native `blood pkg add` (dry_run=${effective_dry_run}) for ${pkg_name}")
+    let add_res: (Option<std.sys.Output>, Option<std.sys.IoError>) = try {
+        (Option.Some(run_cmd(blood_bin, add_cmd, "", child_env, 180u64)?), Option.None)
+    } catch {
+        e => (Option.None, Option.Some(e))
+    }
+    let orig_lock_expected: Option<Vec<u8>> = if lock_snaps[0u64].existed {
+        Option.Some(lock_snaps[0u64].bytes.clone())
+    } else {
+        Option.None
+    }
+    if add_res.1 is Option.Some(std.sys.IoError { kind, path }) {
+        let (rb_ok, rb_did) = if effective_dry_run {
+            (true, false)
+        } else {
+            restore_manifest_and_locks(
+                manifest_path, orig_manifest_bytes.view_of(), Option.Some(orig_manifest_bytes.clone()),
+                lock_snaps.view_of(), orig_lock_expected, mut findings,
+            )
+        }
+        let restored = rb_ok && rb_did
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "blood_pkg_add_io_error",
+            message: "failed to execute `blood pkg add` (${path}): ${kind}",
+            hint: if !rb_ok { "external file modifications were detected and preserved; inspect findings and version control" } else if restored { "project files were rolled back cleanly; verify BLOOD_BIN/blood is installed" } else { "project files were not modified; verify BLOOD_BIN/blood is installed" },
+        })
+        let err = first_error_detail(findings.view_of(), "blood_pkg_add_io_error", "failed to execute blood pkg add")
+        return AddReport {
+            schema_version: 1u64, ok: false, exit_code: 1u8, error: err, code: "blood_pkg_add_io_error",
+            spec: args.spec.clone(), package_name: pkg_name, version: pkg_version, version_floor: floor,
+            tree_hash: "", commit: "", lock_path, dry_run: args.dry_run, rolled_back: restored,
+            requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+            required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [],
+            grants_target, approval_argv: [], approval_command: "", authority_detail: "", findings,
+        }
+    }
+    let Option.Some(add_out) = add_res.0 else {
+        return empty_add_report(args, 1u8, "blood_pkg_add_failed", pkg_name, lock_path, findings)
+    }
+    let add_code = exit_code_of(add_out.status)
+    if add_code == 3u8 {
+        // Native exit 3 guarantees "no files modified" — combine BOTH authority AND 24h cooldown in ONE wall!
+        return build_exit3_report(
+            args,
+            Exit3Ctx {
+                pkg_name, pkg_version, floor, tree_hash: eff_expected_hash, commit: expected_commit_sha,
+                lock_path, grants_target, expected_manifest_rel,
+                caps_unrestricted, requested_caps, base_requires_ffi: requires_ffi, rolled_back: false,
+                needs_recent: needs_recent_approval,
+                pinned_spec,
+                cooldown_releases,
+            },
+            add_out,
+            mut findings,
+        )
+    }
+    if add_code != 0u8 {
+        let (rb_ok, rb_did) = if effective_dry_run {
+            (true, false)
+        } else {
+            restore_manifest_and_locks(
+                manifest_path, orig_manifest_bytes.view_of(), Option.Some(orig_manifest_bytes.clone()),
+                lock_snaps.view_of(), orig_lock_expected, mut findings,
+            )
+        }
+        let restored = rb_ok && rb_did
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "blood_pkg_add_failed",
+            message: "`blood pkg add` failed (native exit ${add_code}): ${first_nonempty_output(add_out)}",
+            hint: if effective_dry_run {
+                "dry-run failed without modifying project files"
+            } else if !rb_ok {
+                "external file modifications were detected and preserved; inspect findings and version control"
+            } else if restored {
+                "project files (package.blood and effective package.lock) were rolled back cleanly"
+            } else {
+                "project files were not modified"
+            },
+        })
+        let err = first_error_detail(findings.view_of(), "blood_pkg_add_failed", "blood pkg add failed")
+        return AddReport {
+            schema_version: 1u64, ok: false, exit_code: 1u8, error: err, code: "blood_pkg_add_failed",
+            spec: args.spec.clone(), package_name: pkg_name, version: pkg_version, version_floor: floor,
+            tree_hash: "", commit: "", lock_path, dry_run: args.dry_run, rolled_back: restored,
+            requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+            required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [],
+            cooldown_releases, grants_target, approval_argv: [], approval_command: "", authority_detail: "", findings,
+        }
+    }
+
+    // Native `--dry-run --json` passed authority checks, but 24h cooldown requires explicit `--allow-recent` (exit 3)!
+    if needs_recent_approval {
+        let (app_argv, app_cmd) = build_approval_argv(
+            args,
+            ApprovalDelta {
+                needs_recent: true,
+                pinned_spec,
+                pinned_hash: eff_expected_hash.clone(),
+            },
+        )
+        for ce in cooldown_releases {
+            let role = if ce.direct { "direct release" } else { "transitive dependency" }
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "release_in_cooldown",
+                message: "${role} '${ce.blood_name}@${ce.version}' is within its 24h post-publish cooldown (expires ${ce.cooldown_until_utc})",
+                hint: "wait until ${ce.cooldown_until_utc} or explicitly approve via: ${app_cmd}",
+            })
+        }
+        let err = first_error_detail(findings.view_of(), "release_in_cooldown", "release is within 24h post-publish cooldown")
+        return AddReport {
+            schema_version: 1u64, ok: false, exit_code: 3u8, error: err, code: "release_in_cooldown",
+            spec: args.spec.clone(), package_name: pkg_name, version: pkg_version, version_floor: floor,
+            tree_hash: eff_expected_hash, commit: expected_commit_sha, lock_path, dry_run: args.dry_run, rolled_back: false,
+            requires_human: true, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+            required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [],
+            cooldown_releases, grants_target, approval_argv: app_argv, approval_command: app_cmd,
+            authority_detail: "", findings,
+        }
+    }
+
+    // Native `--dry-run --json` succeeded with exit 0 — return clean dry-run report!
+    if args.dry_run {
+        return AddReport {
+            schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None, code: "dry_run_ok",
+            spec: args.spec.clone(), package_name: pkg_name, version: pkg_version, version_floor: floor,
+            tree_hash: eff_expected_hash, commit: expected_commit_sha, lock_path, dry_run: true, rolled_back: false,
+            requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+            required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [],
+            cooldown_releases, grants_target, approval_argv: [], approval_command: "", authority_detail: "", findings,
+        }
+    }
+
+    // Capture post-`blood pkg add` bytes for concurrent-modification verification during any subsequent rollback!
+    let post_add_manifest_bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(manifest_path)?) } catch { std.sys.IoError { .. } => Option.None }
+    let post_add_lock_bytes: Option<Vec<u8>> = try {
+        if is_regular_package_marker(lock_path)? { Option.Some(std.sys.Fs.read(lock_path)?) } else { Option.None }
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+
+    // Read authoritative hash/version from effective `package.lock` AND collect full resolved graph!
+    let tree_hash = ""
+    let commit = ""
+    let resolved_version = pkg_version.clone()
+    let found_lock_entry = false
+    let new_locked: Vec<bloodpool.core.LockedDepInfo> = []
+    if read_text_opt(lock_path) is Option.Some(lock_txt) {
+        new_locked = bloodpool.core.parse_package_lock(lock_txt)
+        found_lock_entry = for ld in new_locked {
+            if ld.name == pkg_name || (pkg_name.len() == 0u64 && ld.name == args.spec) {
+                if pkg_name.len() == 0u64 { pkg_name = ld.name.clone() }
+                if ld.version.len() > 0u64 { resolved_version = ld.version.clone() }
+                tree_hash = ld.hash.clone()
+                commit = ld.commit.clone()
+                break true
+            }
+        } else { false }
+    }
+
+    // For remote/registry dependencies, a missing lock entry, `blake3:` hash mismatch, OR pinned
+    // commit SHA mismatch MUST roll back loudly!
+    let hash_bad = eff_expected_hash.len() > 0u64 && tree_hash != eff_expected_hash
+    let sha_bad = expected_commit_sha.len() > 0u64 && commit != expected_commit_sha
+    if (is_remote && !found_lock_entry) || hash_bad || sha_bad {
+        let (rb_ok, rb_did) = restore_manifest_and_locks(
+            manifest_path, orig_manifest_bytes.view_of(), post_add_manifest_bytes,
+            lock_snaps.view_of(), post_add_lock_bytes, mut findings,
+        )
+        let restored = rb_ok && rb_did
+        let fcode = if hash_bad {
+            "hash_mismatch"
+        } else if sha_bad {
+            "commit_sha_mismatch"
+        } else {
+            "missing_lock_entry"
+        }
+        let fmsg = if hash_bad {
+            "locked tree hash '${tree_hash}' did not match expected '${eff_expected_hash}'"
+        } else if sha_bad {
+            "locked commit SHA '${commit}' did not match registry-attested '${expected_commit_sha}'"
+        } else {
+            "expected lockfile entry for '${pkg_name}' was not found in '${lock_path}'"
+        }
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: fcode.clone(),
+            message: fmsg,
+            hint: if !rb_ok { "rollback encountered an error; inspect version control" } else if restored { "project files were rolled back cleanly" } else { "project files were not modified" },
+        })
+        let err = first_error_detail(findings.view_of(), fcode, "lock verification failed")
+        return AddReport {
+            schema_version: 1u64, ok: false, exit_code: 1u8, error: err, code: fcode,
+            spec: args.spec.clone(), package_name: pkg_name, version: resolved_version, version_floor: floor,
+            tree_hash, commit, lock_path, dry_run: false, rolled_back: restored,
+            requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+            required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [], grants_target,
+            approval_argv: [], approval_command: "", authority_detail: "", findings,
+        }
+    }
+
+    // Authoritative post-resolve verification against Blood's REAL resolved `package.lock` delta:
+    // if native MVS pulled any newly resolved yanked or unapproved-cooldown transitive `<scope>.<pkg>` dep, roll back cleanly!
+    if args.target_parsed is bloodpool.core.ParsedTarget.RegistryPkg { version: ver_opt_post, .. } {
+        let now_post = now_unix_secs_cli()
+        let (post_cds, post_fatal) = verify_resolved_lock_entries_cli(
+            args.global.registry, pkg_name, new_locked.view_of(), existing_locked.view_of(), now_post,
+        )
+        if post_fatal is Option.Some(perr) {
+            let (rb_ok, rb_did) = restore_manifest_and_locks(
+                manifest_path, orig_manifest_bytes.view_of(), post_add_manifest_bytes,
+                lock_snaps.view_of(), post_add_lock_bytes, mut findings,
+            )
+            findings.push(bloodpool.core.Finding {
+                severity: "error", code: perr.code.clone(), message: perr.message.clone(), hint: perr.hint.clone(),
+            })
+            let err = first_error_detail(findings.view_of(), perr.code, "post-resolve verification failed")
+            return AddReport {
+                schema_version: 1u64, ok: false, exit_code: 1u8, error: err, code: perr.code,
+                spec: args.spec.clone(), package_name: pkg_name, version: resolved_version, version_floor: floor,
+                tree_hash, commit, lock_path, dry_run: false, rolled_back: rb_ok && rb_did,
+                requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+                required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [],
+                cooldown_releases: post_cds, grants_target, approval_argv: [], approval_command: "", authority_detail: "", findings,
+            }
+        }
+        let allow_post_cd = args.allow_recent && (ver_opt_post is Option.Some(_))
+        if post_cds.len() > 0u64 && !allow_post_cd {
+            let (rb_ok, rb_did) = restore_manifest_and_locks(
+                manifest_path, orig_manifest_bytes.view_of(), post_add_manifest_bytes,
+                lock_snaps.view_of(), post_add_lock_bytes, mut findings,
+            )
+            let (app_argv, app_cmd) = build_approval_argv(args, ApprovalDelta {
+                needs_recent: true, pinned_spec: "${pkg_name}@${resolved_version}", pinned_hash: tree_hash.clone(),
+            })
+            for ce in post_cds {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "release_in_cooldown",
+                    message: "newly resolved transitive dependency '${ce.blood_name}@${ce.version}' is within its 24h post-publish cooldown (expires ${ce.cooldown_until_utc})",
+                    hint: "wait until ${ce.cooldown_until_utc} or explicitly approve via: ${app_cmd}",
+                })
+            }
+            let err = first_error_detail(findings.view_of(), "release_in_cooldown", "transitive dependency is within 24h cooldown")
+            return AddReport {
+                schema_version: 1u64, ok: false, exit_code: 3u8, error: err, code: "release_in_cooldown",
+                spec: args.spec.clone(), package_name: pkg_name, version: resolved_version, version_floor: floor,
+                tree_hash, commit, lock_path, dry_run: false, rolled_back: rb_ok && rb_did,
+                requires_human: true, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+                required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [],
+                cooldown_releases: post_cds, grants_target, approval_argv: app_argv, approval_command: app_cmd, authority_detail: "", findings,
+            }
+        }
+    }
+
+    // Ensure Dep.version MVS floor is written losslessly for Git deps (verifying no concurrent external edit BEFORE patching!)
+    let final_floor = if floor.len() > 0u64 { floor } else { resolved_version.clone() }
+    let expected_manifest_for_check = post_add_manifest_bytes.clone()
+    if is_remote && final_floor.len() > 0u64 && bloodpool.core.is_valid_semver(final_floor) {
+        let cur_pre_patch: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(manifest_path)?) } catch { std.sys.IoError { .. } => Option.None }
+        let manifest_matches_post = match (cur_pre_patch, post_add_manifest_bytes) {
+            (Option.Some(cur_b), Option.Some(exp_b)) => bytes_equal(cur_b.view_of(), exp_b.view_of())
+            _ => false
+        }
+        if !manifest_matches_post {
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "rollback_concurrent_modification",
+                message: "file '${manifest_path}' was modified concurrently by another process before patching Dep.version; preserving external edits",
+                hint: "review `git diff ${manifest_path}` and set `version: \"${final_floor}\"` manually if desired",
+            })
+            let err = first_error_detail(findings.view_of(), "rollback_concurrent_modification", "concurrent modification detected before Dep.version patch")
+            return AddReport {
+                schema_version: 1u64, ok: false, exit_code: 1u8, error: err, code: "rollback_concurrent_modification",
+                spec: args.spec.clone(), package_name: pkg_name, version: resolved_version, version_floor: final_floor,
+                tree_hash, commit, lock_path, dry_run: false, rolled_back: false,
+                requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+                required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [],
+                cooldown_releases, grants_target, approval_argv: [], approval_command: "", authority_detail: "", findings,
+            }
+        }
+        let new_manifest_opt = read_text_opt(manifest_path)
+        let patched_opt: Option<str> = match new_manifest_opt {
+            Option.Some(nm) => bloodpool.core.patch_dep_version_floor(nm, pkg_name, final_floor)
+            Option.None => Option.None
+        }
+        match patched_opt {
+            Option.Some(patched) => {
+                let p_bytes = std.bytes.of_str(patched)
+                let w_err: Option<std.sys.IoError> = try {
+                    std.sys.Fs.write(manifest_path, p_bytes)?
+                    Option.None
+                } catch {
+                    e => Option.Some(e)
+                }
+                if w_err is Option.Some(std.sys.IoError { kind, path }) {
+                    let (rb_ok, rb_did) = restore_manifest_and_locks(
+                        manifest_path, orig_manifest_bytes.view_of(), post_add_manifest_bytes,
+                        lock_snaps.view_of(), post_add_lock_bytes, mut findings,
+                    )
+                    let restored = rb_ok && rb_did
+                    findings.push(bloodpool.core.Finding {
+                        severity: "error",
+                        code: "manifest_write_failed",
+                        message: "failed to write Dep.version floor to '${path}': ${kind}",
+                        hint: if restored { "project files were rolled back cleanly" } else { "check file permissions and version control" },
+                    })
+                    let err = first_error_detail(findings.view_of(), "manifest_write_failed", "failed to write Dep.version floor")
+                    return AddReport {
+                        schema_version: 1u64, ok: false, exit_code: 1u8, error: err, code: "manifest_write_failed",
+                        spec: args.spec.clone(), package_name: pkg_name, version: resolved_version, version_floor: final_floor,
+                        tree_hash, commit, lock_path, dry_run: false, rolled_back: restored,
+                        requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+                        required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [], grants_target,
+                        approval_argv: [], approval_command: "", authority_detail: "", findings,
+                    }
+                }
+                expected_manifest_for_check = Option.Some(p_bytes)
+            }
+            Option.None => {
+                let (rb_ok, rb_did) = restore_manifest_and_locks(
+                    manifest_path, orig_manifest_bytes.view_of(), post_add_manifest_bytes,
+                    lock_snaps.view_of(), post_add_lock_bytes, mut findings,
+                )
+                let restored = rb_ok && rb_did
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "version_floor_patch_failed",
+                    message: "could not patch `Dep.version` floor '${final_floor}' for '${pkg_name}' in package.blood",
+                    hint: if restored { "project files were rolled back cleanly" } else { "check package.blood and version control" },
+                })
+                let err = first_error_detail(findings.view_of(), "version_floor_patch_failed", "failed to patch Dep.version floor")
+                return AddReport {
+                    schema_version: 1u64, ok: false, exit_code: 1u8, error: err, code: "version_floor_patch_failed",
+                    spec: args.spec.clone(), package_name: pkg_name, version: resolved_version, version_floor: final_floor,
+                    tree_hash, commit, lock_path, dry_run: false, rolled_back: restored,
+                    requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+                    required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [], grants_target,
+                    approval_argv: [], approval_command: "", authority_detail: "", findings,
+                }
+            }
+        }
+    }
+
+    // Verify project with `blood check`; roll back BOTH `package.blood` & effective `package.lock` on
+    // BOTH non-zero exit AND subprocess IoError/timeout (never clobbering concurrent external edits)!
+    verbose_log(args.global, "verifying workspace with `blood check`")
+    let chk_res: (Option<std.sys.Output>, Option<std.sys.IoError>) = try {
+        (Option.Some(run_cmd(blood_bin, ["check"], "", child_env, 180u64)?), Option.None)
+    } catch {
+        e => (Option.None, Option.Some(e))
+    }
+    if chk_res.1 is Option.Some(std.sys.IoError { kind, path }) {
+        let (rb_ok, rb_did) = restore_manifest_and_locks(
+            manifest_path, orig_manifest_bytes.view_of(), expected_manifest_for_check,
+            lock_snaps.view_of(), post_add_lock_bytes, mut findings,
+        )
+        let restored = rb_ok && rb_did
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "post_add_check_io_error",
+            message: "failed to execute `blood check` (${path}): ${kind}",
+            hint: if restored { "package.blood and effective package.lock were automatically rolled back" } else { "rollback encountered an error or concurrent edit; inspect findings and version control" },
+        })
+        let err = first_error_detail(findings.view_of(), "post_add_check_io_error", "failed to execute blood check")
+        return AddReport {
+            schema_version: 1u64, ok: false, exit_code: 1u8, error: err, code: "post_add_check_io_error",
+            spec: args.spec.clone(), package_name: pkg_name, version: resolved_version, version_floor: final_floor,
+            tree_hash, commit, lock_path, dry_run: false, rolled_back: restored,
+            requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+            required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [], grants_target,
+            approval_argv: [], approval_command: "", authority_detail: "", findings,
+        }
+    }
+    let Option.Some(chk_out) = chk_res.0 else {
+        let (rb_ok, rb_did) = restore_manifest_and_locks(
+            manifest_path, orig_manifest_bytes.view_of(), expected_manifest_for_check,
+            lock_snaps.view_of(), post_add_lock_bytes, mut findings,
+        )
+        let err = first_error_detail(findings.view_of(), "post_add_check_failed", "blood check failed")
+        return AddReport {
+            schema_version: 1u64, ok: false, exit_code: 1u8, error: err, code: "post_add_check_failed",
+            spec: args.spec.clone(), package_name: pkg_name, version: resolved_version, version_floor: final_floor,
+            tree_hash, commit, lock_path, dry_run: false, rolled_back: rb_ok && rb_did,
+            requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+            required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [], grants_target,
+            approval_argv: [], approval_command: "", authority_detail: "", findings,
+        }
+    }
+    if exit_code_of(chk_out.status) != 0u8 {
+        let (rb_ok, rb_did) = restore_manifest_and_locks(
+            manifest_path, orig_manifest_bytes.view_of(), expected_manifest_for_check,
+            lock_snaps.view_of(), post_add_lock_bytes, mut findings,
+        )
+        let restored = rb_ok && rb_did
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "post_add_check_failed",
+            message: "`blood check` failed after adding '${pkg_name}': ${first_nonempty_output(chk_out)}",
+            hint: if !rb_ok {
+                "automatic rollback encountered an error or concurrent edit; inspect findings and version control"
+            } else if restored {
+                "package.blood and effective package.lock were automatically rolled back to keep your project clean"
+            } else {
+                "project files were not modified"
+            },
+        })
+        let err = first_error_detail(findings.view_of(), "post_add_check_failed", "post-add blood check failed")
+        return AddReport {
+            schema_version: 1u64, ok: false, exit_code: 1u8, error: err, code: "post_add_check_failed",
+            spec: args.spec.clone(), package_name: pkg_name, version: resolved_version, version_floor: final_floor,
+            tree_hash, commit, lock_path, dry_run: false, rolled_back: restored,
+            requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+            required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [], grants_target,
+            approval_argv: [], approval_command: "", authority_detail: "", findings,
+        }
+    }
+
+    AddReport {
+        schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None, code: "added",
+        spec: args.spec.clone(), package_name: pkg_name, version: resolved_version, version_floor: final_floor,
+        tree_hash, commit, lock_path, dry_run: false, rolled_back: false,
+        requires_human: false, caps_unrestricted, requested_caps, missing_caps: [], requires_ffi,
+        required_authority: [], required_grants: [], required_manifest_edits: [], required_callbacks: [],
+        cooldown_releases, grants_target,
+        approval_argv: [], approval_command: "", authority_detail: "", findings,
+    }
+}

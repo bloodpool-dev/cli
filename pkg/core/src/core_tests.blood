@@ -1,0 +1,656 @@
+namespace bloodpool.core
+
+test "naming accepts valid two-segment and multi-segment community names" {
+    assert validate_package_name("bluet.fletcher4") == NameStatus.ValidTwoSegment { scope: "bluet", pkg: "fletcher4" }
+    assert validate_package_name("bloodpool.core") == NameStatus.ValidTwoSegment { scope: "bloodpool", pkg: "core" }
+    assert validate_package_name("bluet.reedsolomon.par") == NameStatus.ValidTwoSegment { scope: "bluet", pkg: "reedsolomon.par" }
+}
+
+test "naming classifies valid single-segment package as legacy incomplete name" {
+    assert validate_package_name("discord") == NameStatus.LegacySingleSegment { name: "discord" }
+    assert validate_package_name("fletcher4") == NameStatus.LegacySingleSegment { name: "fletcher4" }
+}
+
+test "naming rejects reserved compiler heads, official package heads, windows devices, and invalid grammar" {
+    assert validate_package_name("") is .Invalid { code: "empty_name", .. }
+    assert validate_package_name("Bluet.fletcher4") is .Invalid { code: "invalid_segment", .. }
+    assert validate_package_name("bluet-dev.pkg") is .Invalid { code: "invalid_segment", .. }
+    assert validate_package_name("0xzknw.pkg") is .Invalid { code: "invalid_segment", .. }
+    assert validate_package_name("ab.pkg") is .Invalid { code: "scope_length", .. }
+    assert validate_package_name("abcdefghijklmnopqrstuvwxyz.pkg") is .Invalid { code: "scope_length", .. }
+    assert validate_package_name("core") is .Invalid { code: "reserved_head", .. }
+    assert validate_package_name("core.utils") is .Invalid { code: "reserved_head", .. }
+    assert validate_package_name("std.extra") is .Invalid { code: "reserved_head", .. }
+    assert validate_package_name("u64.math") is .Invalid { code: "reserved_head", .. }
+    assert validate_package_name("http.router") is .Invalid { code: "official_head", .. }
+    assert validate_package_name("parquet.arrow") is .Invalid { code: "official_head", .. }
+    assert validate_package_name("con.pkg") is .Invalid { code: "windows_device", .. }
+    assert validate_package_name("bluet.nul") is .Invalid { code: "windows_device", .. }
+}
+
+test "github handle normalization handles hyphens, case, and digit-first refusal" {
+    assert normalize_github_handle("BloodPool-Dev") == Option.Some("bloodpool_dev")
+    assert normalize_github_handle("bluet") == Option.Some("bluet")
+    assert normalize_github_handle("0xZKnw") == Option.None
+    assert normalize_github_handle("ab") == Option.None
+    assert normalize_github_handle("FuturixAI-and-Quantum-Works") == Option.None
+}
+
+test "strict semver accepts valid 2.0.0 and rejects v-prefix or leading zeros" {
+    assert parse_semver("0.1.0") == Option.Some(SemVer { major: 0u64, minor: 1u64, patch: 0u64, pre: "", build: "" })
+    assert parse_semver("1.2.3-alpha.1+sha.abc") == Option.Some(SemVer { major: 1u64, minor: 2u64, patch: 3u64, pre: "alpha.1", build: "sha.abc" })
+    assert !is_valid_semver("")
+    assert !is_valid_semver("v0.1.0")
+    assert !is_valid_semver("01.0.0")
+    assert !is_valid_semver("1.02.0")
+    assert !is_valid_semver("1.2")
+    assert !is_valid_semver("1.2.3.4")
+    assert !is_valid_semver("1.2.3-")
+    assert !is_valid_semver("1.2.3+")
+    assert !is_valid_semver("1.2.3-01")
+}
+
+test "manifest parser reads package.blood fields, caps distinction, ffi, and deps" {
+    let text = """
+    // Comment mentioning name: "fake"
+    Package {
+        name: "bluet.reedsolomon"
+        version: "0.2.1"
+        caps: [.Scheduler]
+        deps: [
+            Dep { name: "bluet.fletcher4", source: .Git { url: "https://github.com/bluet/fletcher4.blood.git", tag: "v0.1.0", version: "0.1.0" }, caps: [] }
+        ]
+        test_deps: [
+            Dep { name: "verify", source: .Blood }
+        ]
+    }
+    """
+    let pkg = parse_package_manifest(text)
+    assert pkg.name == "bluet.reedsolomon"
+    assert pkg.version == "0.2.1"
+    assert pkg.has_caps
+    assert pkg.caps.len() == 1u64
+    assert pkg.caps[0u64] == "Scheduler"
+    assert !pkg.has_ffi
+    assert pkg.deps.len() == 1u64
+    assert pkg.deps[0u64].name == "bluet.fletcher4"
+    assert pkg.deps[0u64].version == "0.1.0"
+    assert pkg.deps[0u64].tag == "v0.1.0"
+    assert pkg.test_deps.len() == 1u64
+    assert pkg.test_deps[0u64].name == "verify"
+    assert pkg.test_deps[0u64].is_test
+
+    let no_caps = parse_package_manifest("Package { name: \"bluet.open\" version: \"0.1.0\" }")
+    assert !no_caps.has_caps
+}
+
+test "manifest parser reads workspace.blood members and package.lock hashes" {
+    let ws = parse_workspace_manifest("Workspace { members: [\".\", \"bench\", \"pkg/core\"] }")
+    assert ws.len() == 3u64
+    assert ws[0u64] == "."
+    assert ws[1u64] == "bench"
+
+    let lock = """
+    Lock {
+      deps: [
+        LockedDep {
+          name: "bluet.fletcher4"
+          url: "https://github.com/bluet/fletcher4.blood.git"
+          version: "0.1.0"
+          ref: "refs/tags/v0.1.0"
+          commit: "4e37d9278af11dd068f96a1a947bf427c2d18743"
+          hash: "blake3:f75bc453d74402aeb0c80942f8486f6f905e4916ad79dd9fe6f9d83c54574cc6"
+        }
+      ]
+    }
+    """
+    let locked = parse_package_lock(lock)
+    assert locked.len() == 1u64
+    assert locked[0u64].name == "bluet.fletcher4"
+    assert locked[0u64].version == "0.1.0"
+    assert locked[0u64].commit == "4e37d9278af11dd068f96a1a947bf427c2d18743"
+    assert locked[0u64].hash == "blake3:f75bc453d74402aeb0c80942f8486f6f905e4916ad79dd9fe6f9d83c54574cc6"
+
+    // Blood v0.0.26 `blood pkg add --rev` writes `rev:` instead of `commit:` in `package.lock`!
+    let rev_lock = """
+    Lock {
+      deps: [
+        LockedDep {
+          name: "bluet.fletcher4"
+          url: "https://github.com/bluet/fletcher4.blood"
+          version: "0.1.0"
+          rev: "4e37d9278af11dd068f96a1a947bf427c2d18743"
+          hash: "blake3:f75bc453d74402aeb0c80942f8486f6f905e4916ad79dd9fe6f9d83c54574cc6"
+        }
+      ]
+    }
+    """
+    let rev_locked = parse_package_lock(rev_lock)
+    assert rev_locked.len() == 1u64 && rev_locked[0u64].commit == "4e37d9278af11dd068f96a1a947bf427c2d18743"
+}
+
+test "patch_dep_version_floor losslessly inserts and updates Dep.version" {
+    let orig = """
+    Package {
+        name: "app"
+        // keep this comment!
+        deps: [
+            Dep { name: "bluet.fletcher4", source: .Git { url: "https://github.com/bluet/fletcher4.blood.git", tag: "v0.1.0" } }
+        ]
+    }
+    """
+    let .Some(patched) = patch_dep_version_floor(orig, "bluet.fletcher4", "0.1.0") else {
+        assert false
+        return
+    }
+    assert patched.contains("// keep this comment!")
+    assert patched.contains("version: \"0.1.0\"")
+    let parsed = parse_package_manifest(patched)
+    assert parsed.deps.len() == 1u64
+    assert parsed.deps[0u64].version == "0.1.0"
+
+    // Updating existing version replaces rather than duplicates
+    let .Some(updated) = patch_dep_version_floor(patched, "bluet.fletcher4", "0.2.0") else {
+        assert false
+        return
+    }
+    assert updated.contains("version: \"0.2.0\"")
+    assert !updated.contains("version: \"0.1.0\"")
+}
+
+test "source_lint detects stray main, host provide, and unsafe while ignoring comments and strings" {
+    let clean = """
+    namespace bluet.fletcher4
+    // pub fn main() {}
+    pub fn doc() -> str { "provide { std.sys.Host } std.Unsafe pub fn main()" }
+    """
+    assert !detect_stray_main(clean)
+    assert !detect_host_provide(clean)
+    assert !detect_unsafe_usage(clean)
+
+    let dirty = """
+    namespace bluet.bad
+    pub fn main() needs { std.sys.Host } {
+        provide { std.sys.Host } {
+            let _ = std.Unsafe
+        }
+    }
+    """
+    assert detect_stray_main(dirty)
+    assert detect_host_provide(dirty)
+    assert detect_unsafe_usage(dirty)
+}
+
+test "semver handles huge overflow cleanly without trapping" {
+    assert !is_valid_semver("99999999999999999999999999999.0.0")
+    assert !is_valid_semver("0.99999999999999999999999999999.0")
+}
+
+test "patch_dep_version_floor handles multiline git block and preserves sibling deps" {
+    let orig = """
+    Package {
+        name: "app"
+        deps: [
+            Dep {
+                name: "bluet.fletcher4"
+                source: .Git {
+                    url: "https://github.com/bluet/fletcher4.blood.git"
+                    tag: "v0.1.0"
+                }
+                caps: []
+            }
+            Dep { name: "csv", source: .Blood }
+        ]
+    }
+    """
+    let Option.Some(patched) = patch_dep_version_floor(orig, "bluet.fletcher4", "0.1.0") else {
+        assert false
+        return
+    }
+    let parsed = parse_package_manifest(patched)
+    assert parsed.deps.len() == 2u64
+    assert parsed.deps[0u64].version == "0.1.0"
+    assert parsed.deps[1u64].name == "csv"
+    assert parsed.deps[1u64].source_kind == "Blood"
+}
+
+test "preflight allows legacy single-segment name as warning when opted in and serializes to JSON" {
+    let rep = run_static_preflight(StaticCheckInput {
+        manifest_text: "Package { name: \"discord\" version: \"0.5.1\" caps: [] }",
+        sources: ["namespace discord\npub fn hi() -> u64 { 1u64 }\n"],
+        has_license: true,
+        has_bench_dir: false,
+        has_root_workspace: false,
+        workspace_members: [],
+        allow_legacy_name: true,
+    })
+    assert rep.ok
+    assert rep.legacy_single_name
+    assert rep.findings.len() == 1u64
+    assert rep.findings[0u64].severity == "warning"
+    let json = std.json.encode(rep)
+    assert json.contains("\"schema_version\":1")
+    assert json.contains("\"legacy_single_name\":true")
+}
+
+test "patch_dep_version_floor handles trailing comma and test filename helper works" {
+    let orig = "Package { name: \"app\" deps: [Dep { name: \"bluet.fletcher4\", source: .Git { url: \"https://example.com/a.git\", tag: \"v0.1.0\", } }] }"
+    let Option.Some(patched) = patch_dep_version_floor(orig, "bluet.fletcher4", "0.1.0") else {
+        assert false
+        return
+    }
+    assert !patched.contains(", ,")
+    assert parse_package_manifest(patched).deps[0u64].version == "0.1.0"
+    assert is_test_source_filename("core_tests.blood")
+    assert is_test_source_filename("api_spec.blood")
+    assert is_test_source_filename("tests.blood")
+    assert !is_test_source_filename("fletcher4.blood")
+}
+
+test "source_lint detects unsafe and host provide inside string interpolations and avoids custom Host false positives" {
+    let interp_single = r#"
+    namespace bluet.sneaky
+    pub fn f() -> str { "prefix ${std.Unsafe} suffix" }
+    "#
+    assert detect_unsafe_usage(interp_single)
+
+    let interp_triple = r#"namespace bluet.sneaky
+pub fn f() -> str { """hi ${provide { std.sys.Host } { 1 }} bye""" }
+"#
+    assert detect_host_provide(interp_triple)
+
+    let custom_provider = """
+    namespace bluet.ok
+    pub fn f() {
+        provide { mypkg.Host, custom.PoolTasks } {
+            let _ = 1u64
+        }
+    }
+    """
+    assert !detect_host_provide(custom_provider)
+
+    let real_pool = """
+    namespace bluet.bad
+    pub fn f() {
+        provide { std.tasks.PoolTasks } {
+            let _ = 1u64
+        }
+    }
+    """
+    assert detect_host_provide(real_pool)
+
+    // Escaped $$ before { is literal, NOT interpolation
+    let escaped_dollar = r#"
+    namespace bluet.ok
+    pub fn f() -> str { "$${std.Unsafe} $${provide { std.sys.Host } { 1 }}" }
+    pub fn g() -> str { """$${std.Unsafe}""" }
+    "#
+    assert !detect_unsafe_usage(escaped_dollar)
+    assert !detect_host_provide(escaped_dollar)
+
+    // Only bare `b"..."` / `b"""..."""` are non-interpolating byte strings;
+    // `br"..."` and `r#b"..."` are tagged interpolating strings in Blood and MUST be scanned!
+    let byte_strings = r##"
+    namespace bluet.ok
+    pub fn f() -> [u8] { b"${std.Unsafe} ${provide { std.sys.Host } { 1 }}" }
+    "##
+    assert !detect_unsafe_usage(byte_strings)
+    assert !detect_host_provide(byte_strings)
+
+    let tagged_br = r#"
+    namespace bluet.sneaky
+    pub fn f() -> str { br"${std.Unsafe}" }
+    "#
+    assert detect_unsafe_usage(tagged_br)
+
+    let tagged_raw_b = r#"
+    namespace bluet.sneaky
+    pub fn f() -> str { r#b"${std.Unsafe}" }
+    "#
+    assert detect_unsafe_usage(tagged_raw_b)
+
+    let tagged_raw_r = r#"
+    namespace bluet.sneaky
+    pub fn f() -> str { r#r"${std.Unsafe}" }
+    "#
+    assert detect_unsafe_usage(tagged_raw_r)
+
+    // Escaped identifiers (`r#sys`, `r#tasks`, `r#Unsafe`) MUST still be detected!
+    let escaped_ident_host = """
+    namespace bluet.bad
+    pub fn f() {
+        provide { std.r#sys.Host } { let _ = 1u64 }
+    }
+    """
+    assert detect_host_provide(escaped_ident_host)
+
+    let escaped_ident_pool = """
+    namespace bluet.bad
+    pub fn f() {
+        provide { std.r#tasks.PoolTasks } { let _ = 1u64 }
+    }
+    """
+    assert detect_host_provide(escaped_ident_pool)
+
+    let escaped_ident_unsafe = """
+    namespace bluet.bad
+    pub fn f() { let _ = std.r#Unsafe }
+    """
+    assert detect_unsafe_usage(escaped_ident_unsafe)
+
+    // Qualified custom namespace ending with .std.sys.Host / .std.Unsafe must not false-positive
+    let prefixed_ns = """
+    namespace bluet.ok
+    pub fn f() {
+        provide { mypkg.std.sys.Host, mypkg.std.tasks.PoolTasks } {
+            let _ = mypkg.std.Unsafe
+        }
+    }
+    """
+    assert !detect_host_provide(prefixed_ns)
+    assert !detect_unsafe_usage(prefixed_ns)
+
+    // Deeply nested (>32) interpolations must still be scanned without truncation
+    let open_interp = r#""${"#
+    let close_interp = r#"}"#
+    let deep = "namespace bluet.deep\npub fn f() -> str { "
+    for _ in 0u64..40u64 {
+        deep = "${deep}${open_interp}"
+    }
+    deep = "${deep}std.Unsafe"
+    for _ in 0u64..40u64 {
+        deep = "${deep}${close_interp}\""
+    }
+    deep = "${deep} }\n"
+    assert detect_unsafe_usage(deep)
+}
+
+test "manifest supports raw string literals and treats ffi .None as no FFI" {
+    let text = """
+    Package {
+        name: r"bluet.rawpkg"
+        version: r#"0.1.0"#
+        src: "lib"
+        caps: []
+        ffi: .None
+        deps: [
+            Dep { name: r"bluet.fletcher4", source: .Git { url: r#"https://github.com/bluet/fletcher4.blood.git"#, tag: r"v0.1.0" } }
+        ]
+    }
+    """
+    let pkg = parse_package_manifest(text)
+    assert pkg.name == "bluet.rawpkg"
+    assert pkg.version == "0.1.0"
+    assert pkg.src_dir == "lib"
+    assert !pkg.has_ffi
+    assert pkg.deps.len() == 1u64
+    assert pkg.deps[0u64].name == "bluet.fletcher4"
+    assert pkg.deps[0u64].url == "https://github.com/bluet/fletcher4.blood.git"
+    assert pkg.deps[0u64].tag == "v0.1.0"
+
+    let sec = compute_security_profile(pkg, [])
+    assert sec.zero_ffi
+
+    // Also verify escaped/commented `.None` variants for `ffi:`
+    assert !parse_package_manifest("Package { name: \"bluet.a\" version: \"0.1.0\" ffi: .r#None }").has_ffi
+    assert !parse_package_manifest("Package { name: \"bluet.a\" version: \"0.1.0\" ffi: . /* no native */ None }").has_ffi
+    assert !parse_package_manifest("Package { name: \"bluet.a\" version: \"0.1.0\" ffi: r#Option . r#None }").has_ffi
+
+    let Option.Some(patched) = patch_dep_version_floor(text, "bluet.fletcher4", "0.1.0") else {
+        assert false
+        return
+    }
+    assert parse_package_manifest(patched).deps[0u64].version == "0.1.0"
+}
+
+test "patch_dep_version_floor handles closing brace on field line, multiline indentation, and tab after trailing comma" {
+    // 1. Multi-line block where closing `}` is on same line as last field
+    let same_line_close = "Package {\n    name: \"app\"\n    deps: [\n        Dep { name: \"bluet.a\", source: .Git {\n            url: \"https://example.com/a.git\", tag: \"v0.1.0\" } }\n    ]\n}\n"
+    let Option.Some(p1) = patch_dep_version_floor(same_line_close, "bluet.a", "0.1.0") else {
+        assert false
+        return
+    }
+    assert p1.contains("tag: \"v0.1.0\", version: \"0.1.0\" }")
+    assert parse_package_manifest(p1).deps[0u64].version == "0.1.0"
+
+    // 2. Multi-line block where closing `}` is on its own line (must NOT double indentation)
+    let own_line_close = "Package {\n    name: \"app\"\n    deps: [\n        Dep {\n            name: \"bluet.a\"\n            source: .Git {\n                url: \"https://example.com/a.git\"\n                tag: \"v0.1.0\"\n            }\n        }\n    ]\n}\n"
+    let Option.Some(p2) = patch_dep_version_floor(own_line_close, "bluet.a", "0.1.0") else {
+        assert false
+        return
+    }
+    assert p2.contains("\n                version: \"0.1.0\"\n            }")
+    assert !p2.contains("                        version:")
+
+    // 3. Single-line block with trailing comma followed by tab
+    let tab_comma = "Package { name: \"app\" deps: [Dep { name: \"bluet.a\", source: .Git { url: \"https://example.com/a.git\", tag: \"v0.1.0\",\t } }] }"
+    let Option.Some(p3) = patch_dep_version_floor(tab_comma, "bluet.a", "0.1.0") else {
+        assert false
+        return
+    }
+    assert !p3.contains(", ,")
+    assert !p3.contains(",\t,")
+    assert parse_package_manifest(p3).deps[0u64].version == "0.1.0"
+
+    // 4. Trailing block comment after comma must not cause double comma
+    let comment_comma = "Package { name: \"app\" deps: [Dep { name: \"bluet.a\", source: .Git { url: \"https://example.com/a.git\", tag: \"v0.1.0\", /* keep */ } }] }"
+    let Option.Some(p4) = patch_dep_version_floor(comment_comma, "bluet.a", "0.1.0") else {
+        assert false
+        return
+    }
+    assert !p4.contains("*/,")
+    assert p4.contains("/* keep */ version: \"0.1.0\"")
+    assert parse_package_manifest(p4).deps[0u64].version == "0.1.0"
+}
+
+test "package rename patches Package.name, entry, namespaces, and README without touching comments or strings" {
+    let manifest = """
+    // Keep comment about name: "discord"
+    Package {
+        name: "discord"
+        version: "0.5.1"
+        entry: "discord.main"
+        caps: []
+    }
+    """
+    let Option.Some(m2) = patch_package_name(manifest, "discord", "alice.discord") else {
+        assert false
+        return
+    }
+    assert m2.contains("// Keep comment about name: \"discord\"")
+    let parsed = parse_package_manifest(m2)
+    assert parsed.name == "alice.discord"
+    assert parsed.entry == "alice.discord.main"
+    // Reject migrating to another single-segment name
+    assert patch_package_name(manifest, "discord", "other") is Option.None
+
+    let src = r#"
+    // 繁體中文註解 namespace discord — café
+    namespace discord.rest
+
+    pub fn doc() -> str { "namespace discord" }
+    pub fn call_interp(x: u64) -> str { "val=${x}" }
+    "#
+    let (src2, n) = rewrite_source_namespace(src, "discord", "alice.discord")
+    assert n == 1u64
+    assert src2.contains("// 繁體中文註解 namespace discord — café")
+    assert src2.contains("namespace alice.discord.rest")
+    assert src2.contains("\"namespace discord\"")
+
+    // Compiler-guided diagnostic parser + exact Unicode-scalar (line, col) splicer (handles spaces, Windows paths, and rejects bare unbound `discord`)
+    let diag_json = r#"{"ok":false,"diagnostics":["[load] rejected unbound_name: discord.rest.Client is not bound (src/my file.blood) at src/my file.blood:3:29\n --> src/my file.blood:3:29","[load] rejected unbound_name: discord is not bound (src/bare.blood) at src/bare.blood:4:9","[load] rejected unbound_name: discord.rest (C:\\pkg\\src\\a.blood) at C:\\pkg\\src\\a.blood:2:5"]}"#
+    let sites = parse_unbound_package_sites(diag_json, "discord")
+    assert sites.len() == 2u64
+    assert sites[0u64] == UnboundRefSite { file: "src/my file.blood", line: 3u64, col: 29u64 }
+    assert sites[1u64] == UnboundRefSite { file: "C:\\pkg\\src\\a.blood", line: 2u64, col: 5u64 }
+
+    // Preceding multi-byte UTF-8 (`café` = 5 bytes, 4 scalars): scalar col 29 hits real reference, NEVER string!
+    let sample_code = "namespace alice.discord\npub fn go() -> u64 {\n    let s = \"café discord\"; discord.rest.make()\n    0u64\n}\n"
+    let (patched_code, p_n) = apply_compiler_guided_rewrites(sample_code, [sites[0u64].clone()], "discord", "alice.discord")
+    assert p_n == 1u64
+    assert patched_code.contains("\"café discord\"; alice.discord.rest.make()")
+
+    // Real Blood v0.0.26 `[load]` format (`rejected unbound_name: discord (discord/src/sub.blood) at discord/src/sub.blood:2:24`)
+    // rewrites qualified `discord.hi()` while NEVER rewriting bare unbound `discord`!
+    let v26_diag = r#"{"ok":false,"diagnostics":["[load] rejected unbound_name: discord (discord/src/sub.blood) at discord/src/sub.blood:2:21\n --> discord/src/sub.blood:2:21\n  |\n2 | pub fn c() -> u64 { discord.hi() }","[load] rejected unbound_name: discord (discord/src/sub.blood) at discord/src/sub.blood:3:21\n --> discord/src/sub.blood:3:21\n  |\n3 | pub fn b() -> u64 { discord }"]}"#
+    let v26_sites = parse_unbound_package_sites(v26_diag, "discord")
+    assert v26_sites.len() == 2u64
+    let v26_src = "namespace alice.discord.sub\npub fn c() -> u64 { discord.hi() }\npub fn b() -> u64 { discord }\n"
+    let (v26_patched, v26_n) = apply_compiler_guided_rewrites(v26_src, v26_sites.view_of(), "discord", "alice.discord")
+    assert v26_n == 1u64
+    assert v26_patched.contains("alice.discord.hi()")
+    assert v26_patched.contains("{ discord }")
+
+    // Target-head collision detector ignores `namespace`, comments/strings, and qualified package paths (`alice.other.*`, `alice.discord.*`),
+    // while catching genuine local bindings (`fn f(alice: Local)`, `let alice = ...`)!
+    assert !source_has_target_head_identifier("namespace alice.discord\n// alice\npub fn g() -> str { alice.other.hi(); alice.discord.x(); \"alice\" }\n", "alice")
+    assert source_has_target_head_identifier("namespace alice.discord\npub fn f(alice: Local) -> u64 { alice.x }\n", "alice")
+
+    // Multi-byte UTF-8 (`é`) + field-suffix boundary (`username: "discord"`, `display_name: "discord"`)
+    let readme = "Café guide: `blood pkg add github:alice/discord.blood@v0.5.1 --name discord` or `Dep { name: \"discord\", username: \"discord\", display_name: \"discord\" }`."
+    let (r2, rn) = rewrite_readme_install_hints(readme, "discord", "alice.discord")
+    assert rn == 2u64
+    assert r2.contains("Café guide:")
+    assert r2.contains("--name alice.discord")
+    assert r2.contains("Dep { name: \"alice.discord\"")
+    assert r2.contains("username: \"discord\"")
+    assert r2.contains("display_name: \"discord\"")
+}
+
+test "static preflight passes clean two-segment library and catches common publish errors" {
+    let ok_rep = run_static_preflight(StaticCheckInput {
+        manifest_text: "Package { name: \"bluet.fletcher4\" version: \"0.1.0\" caps: [] }",
+        sources: ["namespace bluet.fletcher4\npub fn sum() -> u64 { 0u64 }\n"],
+        has_license: true,
+        has_bench_dir: false,
+        has_root_workspace: false,
+        workspace_members: [],
+        allow_legacy_name: false,
+    })
+    assert ok_rep.ok
+    assert ok_rep.security.zero_cap
+    assert ok_rep.security.zero_unsafe
+    assert ok_rep.security.zero_ffi
+
+    let bad_rep = run_static_preflight(StaticCheckInput {
+        manifest_text: "Package { name: \"discord\" version: \"v0.1.0\" }",
+        sources: ["namespace discord\npub fn main() {}\n"],
+        has_license: false,
+        has_bench_dir: true,
+        has_root_workspace: false,
+        workspace_members: [],
+        allow_legacy_name: false,
+    })
+    assert !bad_rep.ok
+    assert bad_rep.legacy_single_name
+    // Must flag single-segment name, invalid semver, missing license, stray main, missing bench workspace
+    assert bad_rep.findings.len() >= 5u64
+}
+
+test "semver length+lex prerelease compare, prefix families, and POSIX shell quoting" {
+    assert semver_gt("0.2.0", "0.1.9")
+    assert semver_gt("1.0.0", "1.0.0-rc.10")
+    assert semver_gt("1.0.0-rc.10", "1.0.0-rc.9")
+    assert semver_gt("1.0.0-18446744073709551616", "1.0.0-18446744073709551615")
+    assert !semver_gt("1.0.0-18446744073709551615", "1.0.0-18446744073709551616")
+    assert is_prerelease("1.0.0-rc.1") && !is_prerelease("1.0.0")
+
+    assert names_share_prefix_family("bluet.foo", "bluet.foo.bar")
+    assert names_share_prefix_family("bluet.foo.bar", "bluet.foo")
+    assert !names_share_prefix_family("bluet.foo", "bluet.foobar")
+    assert !names_share_prefix_family("bluet.foo", "bluet.bar")
+    assert !names_share_prefix_family("bluet.foo", "bluet.foo")
+
+    assert official_blood_packages().len() == 128u64
+    assert is_official_blood_package("csv") && is_official_blood_package("sql.pg")
+    assert is_official_blood_package("mcp.http") && is_official_blood_package("crypto.awslc") && is_official_blood_package("text.font")
+    assert !is_official_blood_package("crypto.openssl") && !is_official_blood_package("tls.openssl")
+    assert !is_official_blood_package("sql.nonexistent") && is_under_official_head("sql.nonexistent")
+    assert is_builtin_reserved_head("std") && !is_builtin_reserved_head("bluet")
+
+    assert shell_quote_posix("a'b") == "'a'\\''b'"
+    assert format_argv_posix(["bloodpool", "add", "bluet.fletcher4", "--reason", "it's broken"]) == "bloodpool add bluet.fletcher4 --reason 'it'\\''s broken'"
+    // `argv[0]` MUST also be shell-quoted if it contains spaces or metacharacters!
+    assert format_argv_posix(["true;touch /tmp/x", "add"]) == "'true;touch /tmp/x' add"
+    assert try_format_argv_posix(["bloodpool", "bad\narg"]) is Option.None
+    // Strict HTTPS origin & repo URL canonicalization (strips default :443, rejects userinfo/paths!)
+    assert canonicalize_https_origin("https://GitHub.com:443") == Option.Some("https://github.com")
+    assert canonicalize_https_origin("https://gitlab.example.com:8443") == Option.Some("https://gitlab.example.com:8443")
+    assert canonicalize_https_origin("https://github.com:0443") is Option.None
+    assert canonicalize_https_origin("https://github.com/path") is Option.None
+    assert canonicalize_https_origin("https://user@github.com") is Option.None
+    assert normalize_https_repo_url("https://GitHub.com:443/bluet/repo.git/") == Option.Some("https://github.com/bluet/repo")
+    assert normalize_https_repo_url("https://github.com/alice/lib..old") == Option.Some("https://github.com/alice/lib..old")
+    assert normalize_https_repo_url("https://github.com/alice/../escape") is Option.None
+}
+
+test "universal parse_target enforces all 6 explicit rules without disk probing" {
+    let hosts: [str; 2] = ["bloodpool.dev", "bloodpool.io"]
+
+    // Rule 1: Explicit LocalPath (POSIX & Windows, incl. spaces!) + rejection of mixed-sep UNC/device/ADS/drive-relative/tilde/flags
+    assert parse_target(".", hosts) == ParsedTarget.LocalPath { path: "." }
+    assert parse_target("..", hosts) == ParsedTarget.LocalPath { path: ".." }
+    assert parse_target("./my package", hosts) == ParsedTarget.LocalPath { path: "./my package" }
+    assert parse_target("/abs/dir", hosts) == ParsedTarget.LocalPath { path: "/abs/dir" }
+    assert parse_target("C:\\Program Files\\pkg", hosts) == ParsedTarget.LocalPath { path: "C:\\Program Files\\pkg" }
+    assert parse_target("\\\\server\\share", hosts) is ParsedTarget.Ambiguous { code: "unsupported_path_form", .. }
+    assert parse_target("/\\server\\share", hosts) is ParsedTarget.Ambiguous { code: "unsupported_path_form", .. }
+    assert parse_target("./pkg:stream", hosts) is ParsedTarget.Ambiguous { code: "unsupported_path_form", .. }
+    assert parse_target("C:\\work\\pkg:hidden", hosts) is ParsedTarget.Ambiguous { code: "unsupported_path_form", .. }
+    assert parse_target("C:rel", hosts) is ParsedTarget.Ambiguous { code: "drive_relative_path", .. }
+    assert parse_target("~/pkg", hosts) is ParsedTarget.Ambiguous { code: "unexpanded_tilde", .. }
+    assert parse_target("--flag", hosts) is ParsedTarget.Ambiguous { code: "flag_as_target", .. }
+
+    // Rule 2: Pasted Bloodpool Registry URL normalized directly to RegistryPkg (strict port validation!)
+    assert parse_target("https://bloodpool.dev/p/bluet.fletcher4", hosts) == ParsedTarget.RegistryPkg {
+        blood_name: "bluet.fletcher4", scope: "bluet", pkg_slug: "fletcher4", version: Option.None,
+    }
+    assert parse_target("https://bloodpool.dev:443/p/bluet.fletcher4", hosts) == ParsedTarget.RegistryPkg {
+        blood_name: "bluet.fletcher4", scope: "bluet", pkg_slug: "fletcher4", version: Option.None,
+    }
+    assert parse_target("https://bloodpool.io/p/bluet.fletcher4/0.1.0", hosts) == ParsedTarget.RegistryPkg {
+        blood_name: "bluet.fletcher4", scope: "bluet", pkg_slug: "fletcher4", version: Option.Some("0.1.0"),
+    }
+    assert parse_target("https://bloodpool.dev:abc/p/bluet.fletcher4", hosts) is ParsedTarget.Ambiguous { code: "invalid_url_authority", .. }
+    assert parse_target("https://bloodpool.dev:99999/p/bluet.fletcher4", hosts) is ParsedTarget.Ambiguous { code: "invalid_url_authority", .. }
+    assert parse_target("https://:443/a/b", hosts) is ParsedTarget.Ambiguous { code: "invalid_url_authority", .. }
+    // Non-package / HTTP URLs on configured registry host MUST NOT fall through to RemoteVcs!
+    assert parse_target("https://bloodpool.dev/u/bluet", hosts) is ParsedTarget.Ambiguous { code: "invalid_registry_url", .. }
+    assert parse_target("http://bloodpool.dev/p/bluet.fletcher4", hosts) is ParsedTarget.Ambiguous { code: "insecure_registry_url", .. }
+    // GitHub / Codeberg browser URLs (`/tree/main`) MUST be rejected!
+    assert parse_target("https://github.com/alice/repo/tree/main", hosts) is ParsedTarget.Ambiguous { code: "invalid_vcs_url", .. }
+    // Valid Git tag containing `+` (`v1.2.3+build`) MUST be accepted!
+    assert parse_target("github:alice/repo@v1.2.3+build", hosts) is ParsedTarget.RemoteVcs { ref_name: "v1.2.3+build", .. }
+
+    // Rule 3: RemoteVcs (GitHub stripping .git, deep GitLab nested groups, Codeberg, strict git ref validation!)
+    assert parse_target("github:bluet/fletcher4.blood.git@v0.1.0", hosts) == ParsedTarget.RemoteVcs {
+        provider: "github", url: "https://github.com/bluet/fletcher4.blood.git",
+        owner_path: "bluet", repo: "fletcher4.blood", ref_name: "v0.1.0", is_insecure_http: false,
+    }
+    assert parse_target("gitlab:a/b/c/d/e/f/g/h/mylib@v1.0.0", hosts) == ParsedTarget.RemoteVcs {
+        provider: "gitlab", url: "https://gitlab.com/a/b/c/d/e/f/g/h/mylib.git",
+        owner_path: "a/b/c/d/e/f/g/h", repo: "mylib", ref_name: "v1.0.0", is_insecure_http: false,
+    }
+    assert parse_target("http://example.com/a/b", hosts) is ParsedTarget.RemoteVcs { is_insecure_http: true, .. }
+    assert parse_target("https://user@github.com/a/b", hosts) is ParsedTarget.Ambiguous { code: "invalid_url_authority", .. }
+    assert parse_target("github:alice/repo@--evil", hosts) is ParsedTarget.Ambiguous { code: "invalid_git_ref", .. }
+    assert parse_target("github:alice/repo@.hidden", hosts) is ParsedTarget.Ambiguous { code: "invalid_git_ref", .. }
+    assert parse_target("github:alice/repo@v1.lock", hosts) is ParsedTarget.Ambiguous { code: "invalid_git_ref", .. }
+    assert parse_target("github:alice/%2e%2e", hosts) is ParsedTarget.Ambiguous { code: "invalid_vcs_spec", .. }
+
+    // Rule 4: OfficialBloodPkg exact match + fail-closed on unknown official sub-names
+    assert parse_target("csv", hosts) == ParsedTarget.OfficialBloodPkg { name: "csv" }
+    assert parse_target("sql.pg", hosts) == ParsedTarget.OfficialBloodPkg { name: "sql.pg" }
+    assert parse_target("sql.nonexistent", hosts) is ParsedTarget.Ambiguous { code: "unknown_official_package", .. }
+
+    // Rule 5: Official 2+-segment RegistryPkg (including 3-segment `bluet.reedsolomon.par`)
+    assert parse_target("bluet.reedsolomon.par@0.2.1", hosts) == ParsedTarget.RegistryPkg {
+        blood_name: "bluet.reedsolomon.par", scope: "bluet", pkg_slug: "reedsolomon.par", version: Option.Some("0.2.1"),
+    }
+    assert parse_target("bluet.fletcher4@v0.1.0", hosts) is ParsedTarget.Ambiguous { code: "invalid_version", .. }
+
+    // Rule 6: Ambiguous bare names & unprefixed slash paths ALWAYS rejected!
+    assert parse_target("discord", hosts) is ParsedTarget.Ambiguous { code: "ambiguous_single_segment", .. }
+    assert parse_target("pkg/core", hosts) is ParsedTarget.Ambiguous { code: "ambiguous_slash_target", .. }
+    assert parse_target("bluet/fletcher4", hosts) is ParsedTarget.Ambiguous { code: "ambiguous_slash_target", .. }
+}

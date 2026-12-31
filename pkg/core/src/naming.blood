@@ -1,0 +1,254 @@
+namespace bloodpool.core
+
+/// Maximum allowed byte length of a Blood `Package.name`.
+pub const PKG_NAME_MAX: u64 = 128u64
+
+/// Scope length bounds for canonical `<scope>.<pkg>` registry publishing.
+pub const SCOPE_MIN_LEN: u64 = 3u64
+pub const SCOPE_MAX_LEN: u64 = 24u64
+
+/// Exact 35 reserved first segments from Blood's `compiler/drive_core/workspace/locked_cache.blood`.
+priv const PKG_BUILTIN_HEADS: [str; 35] = [
+    "std", "core", "blood", "compiler", "cli", "bind", "ws",
+    "bool", "str", "char", "never", "unit", "void", "buf", "simd", "dyn",
+    "self", "super", "true", "false",
+    "u8", "u16", "u32", "u64", "u128", "usize",
+    "i8", "i16", "i32", "i64", "i128", "isize",
+    "f16", "f32", "f64",
+]
+
+/// Exact 92 official first-party `.Blood` package head segments from `blood 0.0.28 pkg search --json`.
+priv const OFFICIAL_PKG_HEADS: [str; 92] = [
+    "abi", "ansi", "arrow", "audio", "binfmt", "bitmap", "blas", "blood_core", "bls", "brotli",
+    "bsqlite", "cache", "cbor", "color", "config", "crypto", "csv", "decimal", "diff", "ffv1",
+    "flac", "fuzzy", "gguf", "git", "gpu", "grammar", "graph", "grpc", "html", "http", "image",
+    "jni", "jsonrpc", "jwt", "kmeans", "kv", "kzg", "log", "lua", "lz4", "materials", "math", "mcp",
+    "md", "merkle", "mermaid", "metrics", "motion", "msgpack", "noise", "objc", "otel", "parquet",
+    "pdf", "pg", "pool", "proto", "pty", "quic", "ratelimit", "rational", "redis", "regex",
+    "schedule", "secp256k1", "semver", "shader", "sketch", "snappy", "sql", "svg", "syntax", "tar",
+    "terminal", "text", "time", "timeline", "tls", "toml", "tree_sitter", "trie", "tui", "ui",
+    "uint", "verify", "vt", "walk", "watch", "xml", "xz", "yaml", "zip",
+]
+
+/// Windows DOS device names refused by Blood's `pkg_name.blood` (ASCII lowercase form).
+priv const WIN_RESERVED_DEVICES: [str; 27] = [
+    "con", "prn", "aux", "nul", "conin$", "conout$", "clock$",
+    "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]
+
+@derive(std.Eq, std.Show)
+pub enum NameStatus {
+    ValidTwoSegment { scope: str, pkg: str }
+    LegacySingleSegment { name: str }
+    Invalid { code: str, message: str, hint: str }
+}
+
+priv fn is_lower_alpha(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_external_segment_ok(seg: str) -> bool {
+    if seg.len() == 0u64 { return false }
+    if !is_lower_alpha(seg.byte(0u64)) { return false }
+    for i in 1u64..seg.len() {
+        let b = seg.byte(i)
+        if !(is_lower_alpha(b) || is_digit(b) || b == '_') { return false }
+    }
+    true
+}
+
+priv fn is_builtin_head(head: str) -> bool {
+    for r in PKG_BUILTIN_HEADS {
+        if r == head { return true }
+    }
+    false
+}
+
+priv fn is_official_head(head: str) -> bool {
+    for r in OFFICIAL_PKG_HEADS {
+        if r == head { return true }
+    }
+    false
+}
+
+priv fn is_windows_device(seg: str) -> bool {
+    for d in WIN_RESERVED_DEVICES {
+        if d == seg { return true }
+    }
+    false
+}
+
+/// Blood toolchain version for the embedded official `.Blood` package catalog snapshot.
+pub const OFFICIAL_BLOOD_CATALOG_VERSION: str = "0.0.28"
+
+/// Exact 128 official first-party `.Blood` package names from `blood 0.0.28 pkg search --json`.
+/// Separated from `OFFICIAL_PKG_HEADS` so unknown sub-names under an official head (e.g.
+/// `sql.nonexistent`) fail closed instead of pretending to exist or falling back to registry scopes.
+priv const OFFICIAL_BLOOD_PACKAGES: [str; 128] = [
+    "abi", "ansi", "arrow", "audio", "audio.sfx", "binfmt", "bitmap", "blas", "blas.cblas",
+    "blood_core", "bls", "brotli", "bsqlite", "bsqlite.cabi", "cache", "cbor", "color", "config",
+    "crypto", "crypto.awslc", "csv", "decimal", "diff", "ffv1", "flac", "fuzzy", "gguf", "git",
+    "git.config", "gpu", "grammar", "graph", "grpc", "html", "http", "http.h3", "http.tls", "image",
+    "image.cabi", "jni", "jsonrpc", "jwt", "kmeans", "kv", "kzg", "log", "lua", "lz4", "materials",
+    "math", "math.tex", "mcp", "mcp.client", "mcp.events", "mcp.http", "mcp.oauth", "mcp.process",
+    "mcp.skills", "mcp.stdio", "mcp.tasks", "mcp.testing", "md", "merkle", "mermaid", "metrics",
+    "motion", "msgpack", "noise", "objc", "otel", "otel.grpc", "otel.http", "parquet", "pdf", "pg",
+    "pool", "proto", "proto.gen", "pty", "quic", "ratelimit", "rational", "redis", "regex",
+    "schedule", "secp256k1", "semver", "shader", "sketch", "snappy", "sql", "sql.pg", "sql.sqlite",
+    "svg", "syntax", "tar", "terminal", "text.font", "time", "timeline", "tls", "tls.awslc",
+    "tls.io", "toml", "tree_sitter", "trie", "tui", "ui", "ui.android", "ui.app", "ui.authority",
+    "ui.desktop", "ui.doc", "ui.handoff", "ui.render_plan", "ui.terminal", "ui.tokens", "ui.web",
+    "uint", "verify", "vt", "walk", "watch", "watch.cabi", "xml", "xz", "yaml", "zip",
+]
+
+/// Returns true iff `head` is one of the 35 compiler-reserved builtin Blood root segments.
+pub fn is_builtin_reserved_head(head: str) -> bool {
+    is_builtin_head(head)
+}
+
+/// Returns true iff `name` is an exact official first-party `.Blood` package in the versioned catalog.
+pub fn is_official_blood_package(name: str) -> bool {
+    for p in OFFICIAL_BLOOD_PACKAGES {
+        if p == name { return true }
+    }
+    false
+}
+
+/// Returns all 128 official first-party `.Blood` package names for Blood `0.0.28`
+/// (shared across `/official/{name}` static emission, `/v1/search`, and MCP).
+pub fn official_blood_packages() -> Vec<str> {
+    let out: Vec<str> = []
+    for p in OFFICIAL_BLOOD_PACKAGES {
+        out.push(p.clone())
+    }
+    out
+}
+
+/// Returns true iff `name` matches an official first-party `.Blood` root segment at a segment
+/// boundary (`name == head || name.starts_with(head + ".")`).
+pub fn is_under_official_head(name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    let head = name.split(".")[0u64]
+    is_official_head(head)
+}
+
+/// Returns true iff `a` and `b` stand in a strict dot-separated ancestor/descendant prefix
+/// relationship (`a` is a prefix of `b` or `b` is a prefix of `a`). Per Blood upstream
+/// `locked_cache.blood:462-472`, two fetched dependencies in the same prefix family MUST
+/// share the same repository URL to coexist in a single `package.lock`.
+pub fn names_share_prefix_family(a: str, b: str) -> bool {
+    if a.len() == 0u64 || b.len() == 0u64 || a == b { return false }
+    let a_dot = "${a}."
+    let b_dot = "${b}."
+    b.starts_with(a_dot) || a.starts_with(b_dot)
+}
+
+/// Validates a Blood package name against both native Blood external-fetch rules
+/// (`pkg_external_name_refusal`) and Bloodpool's two-segment `<scope>.<pkg>` policy.
+pub fn validate_package_name(name: str) -> NameStatus {
+    if name.len() == 0u64 {
+        return NameStatus.Invalid {
+            code: "empty_name",
+            message: "package name cannot be empty",
+            hint: "set `name: \"<scope>.<pkg>\"` in package.blood",
+        }
+    }
+    if name.len() > PKG_NAME_MAX {
+        return NameStatus.Invalid {
+            code: "name_too_long",
+            message: "package name exceeds ${PKG_NAME_MAX} ASCII bytes",
+            hint: "shorten `Package.name` to at most ${PKG_NAME_MAX} bytes",
+        }
+    }
+    if name.starts_with(".") || name.ends_with(".") {
+        return NameStatus.Invalid {
+            code: "invalid_segment",
+            message: "package name '$name' cannot start or end with '.'",
+            hint: "use dot-separated lowercase words like `myscope.mypkg`",
+        }
+    }
+
+    let segs = name.split(".")
+    for seg in segs {
+        if !is_external_segment_ok(seg) {
+            return NameStatus.Invalid {
+                code: "invalid_segment",
+                message: "segment '$seg' in '$name' is refused for external Blood packages (must match ^[a-z][a-z0-9_]*$)",
+                hint: "rename to lowercase ASCII starting with a letter (replace '-' with '_')",
+            }
+        }
+        if is_windows_device(seg) {
+            return NameStatus.Invalid {
+                code: "windows_device",
+                message: "segment '$seg' in '$name' is a reserved Windows device name",
+                hint: "choose a segment name other than CON/PRN/AUX/NUL/COM0-9/LPT0-9",
+            }
+        }
+    }
+
+    let head = segs[0u64]
+    if is_builtin_head(head) {
+        return NameStatus.Invalid {
+            code: "reserved_head",
+            message: "package name '$name' starts with reserved Blood root '$head'",
+            hint: "prefix with your verified scope, e.g. `myscope.${name}`",
+        }
+    }
+    if is_official_head(head) {
+        return NameStatus.Invalid {
+            code: "official_head",
+            message: "package name '$name' starts with official Blood first-party package name '$head'",
+            hint: "prefix with your verified scope, e.g. `myscope.${name}`",
+        }
+    }
+
+    if segs.len() == 1u64 {
+        return NameStatus.LegacySingleSegment { name: name.clone() }
+    }
+
+    if head.len() < SCOPE_MIN_LEN || head.len() > SCOPE_MAX_LEN {
+        return NameStatus.Invalid {
+            code: "scope_length",
+            message: "scope '$head' must be ${SCOPE_MIN_LEN}..=${SCOPE_MAX_LEN} characters (got ${head.len()})",
+            hint: "choose a scope between ${SCOPE_MIN_LEN} and ${SCOPE_MAX_LEN} lowercase characters",
+        }
+    }
+
+    let dot_at = head.len()
+    let pkg = name[(dot_at + 1u64)..name.len()].clone()
+    NameStatus.ValidTwoSegment { scope: head.clone(), pkg }
+}
+
+/// Normalizes a GitHub username/organization handle to a candidate Bloodpool scope
+/// (lowercase, '-' -> '_'). Returns `None` if the normalized handle is not a valid
+/// Blood external identifier segment (e.g. digit-first handles like `0xZKnw`) or
+/// falls outside `SCOPE_MIN_LEN..=SCOPE_MAX_LEN` or collides with a reserved root.
+pub fn normalize_github_handle(handle: str) -> Option<str> {
+    if handle.len() < SCOPE_MIN_LEN || handle.len() > SCOPE_MAX_LEN {
+        return Option.None
+    }
+    let out: Vec<u8> = []
+    for i in 0u64..handle.len() {
+        let b = handle.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push((b - 'A') + 'a')
+        } else if b == '-' {
+            out.push('_')
+        } else if is_lower_alpha(b) || is_digit(b) || b == '_' {
+            out.push(b)
+        } else {
+            return Option.None
+        }
+    }
+    let norm = try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => return Option.None }
+    if !is_external_segment_ok(norm) { return Option.None }
+    if is_builtin_head(norm) || is_official_head(norm) || is_windows_device(norm) {
+        return Option.None
+    }
+    Option.Some(norm)
+}

@@ -1,0 +1,698 @@
+namespace bloodpool.cli
+
+priv const HTTP_MAX_RESPONSE_BYTES: str = "4194304"
+
+@derive(std.Eq, std.Show)
+pub struct HttpResp {
+    pub status: u16
+    pub body: str
+}
+
+/// Injectable HTTPS JSON transport for Bloodpool registry operations.
+/// Production uses hardened `curl` (`--proto =https --tlsv1.2 --globoff`, no redirects, `-K` 0600
+/// Bearer config, and connect-time DNS private-IP validation + `--resolve` pinning when unproxied);
+/// unit tests provide deterministic in-memory mock layers.
+pub service RegistryHttp default RegistryHttp.Curl {
+    fn get_json(url: str, bearer: Option<str>, timeout_secs: u64) -> HttpResp fails { std.sys.IoError }
+    fn post_json(url: str, body_json: str, bearer: Option<str>, timeout_secs: u64) -> HttpResp fails { std.sys.IoError }
+}
+
+pub fn now_unix_secs_cli() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+pub fn has_ctrl_or_nl_cli(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Strict Bearer token charset (`[A-Za-z0-9_.~+/=-]`, 1..=16384 bytes matching server OIDC JWT
+/// ceiling) preventing curl `-K` config quote/backslash injection.
+pub fn is_safe_bearer_token(tok: str) -> bool {
+    if tok.len() == 0u64 || tok.len() > 16_384u64 { return false }
+    for i in 0u64..tok.len() {
+        let b = tok.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '.' || b == '~' || b == '+' || b == '/' || b == '=' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_u8_dec_cli(s: str) -> Option<u8> {
+    if s.len() == 0u64 || s.len() > 3u64 { return Option.None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    if acc > 255u64 { Option.None } else { Option.Some(acc.to_u8()) }
+}
+
+priv fn is_public_ipv4_octets(a: u8, b: u8, c: u8, _d: u8) -> bool {
+    if a == 0u8 || a == 10u8 || a == 127u8 { return false }
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return false }
+    if a == 169u8 && b == 254u8 { return false }
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return false }
+    if a == 192u8 && b == 168u8 { return false }
+    if a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8) { return false }
+    if a == 198u8 && (b == 18u8 || b == 19u8) { return false }
+    if a >= 224u8 { return false }
+    true
+}
+
+priv fn ascii_lower_cli(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push(b + 32u8) } else { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns `true` iff canonical IPv4 or IPv6 text address `ip` is strictly globally routable
+/// (rejecting loopback, RFC1918, link-local, CGNAT, ULA `fc00::/7`, multicast, unspecified, and
+/// IPv4-mapped `::ffff:` non-public addresses).
+pub fn is_public_resolved_ip(ip: str) -> bool {
+    let low = ascii_lower_cli(ip.trim())
+    if low.len() == 0u64 || has_ctrl_or_nl_cli(low) { return false }
+    if !low.contains(":") {
+        let parts = low.split(".")
+        if parts.len() != 4u64 { return false }
+        match (
+            parse_u8_dec_cli(parts[0u64]),
+            parse_u8_dec_cli(parts[1u64]),
+            parse_u8_dec_cli(parts[2u64]),
+            parse_u8_dec_cli(parts[3u64]),
+        ) {
+            (Option.Some(a), Option.Some(b), Option.Some(c), Option.Some(d)) => is_public_ipv4_octets(a, b, c, d)
+            _ => false
+        }
+    } else {
+        if low == "::" || low == "::1" || low.starts_with("fe8") || low.starts_with("fe9")
+            || low.starts_with("fea") || low.starts_with("feb")
+            || low.starts_with("fc") || low.starts_with("fd")
+            || low.starts_with("ff")
+        {
+            return false
+        }
+        if low.starts_with("::ffff:") {
+            let tail = low[7u64..low.len()].clone()
+            if tail.contains(".") {
+                return is_public_resolved_ip(tail)
+            }
+            return false
+        }
+        // Only permit global unicast IPv6 (`2000::/3`, i.e., leading hex digit '2' or '3')
+        let b0 = low.byte(0u64)
+        b0 == '2' || b0 == '3'
+    }
+}
+
+/// Extracts `(host, port_str)` from a validated `https://host[:port]/...` URL.
+priv fn extract_https_host_port(url: str) -> Option<(str, str)> {
+    if !url.starts_with("https://") { return Option.None }
+    let rest = url[8u64..url.len()].clone()
+    let end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let auth = rest[0u64..end].clone()
+    if auth.len() == 0u64 || auth.contains("@") || auth.contains("[") { return Option.None }
+    let colon_pos: Option<u64> = Option.None
+    for i in 0u64..auth.len() {
+        if auth.byte(i) == ':' { colon_pos = Option.Some(i); break }
+    }
+    match colon_pos {
+        Option.Some(cp) => {
+            let h = auth[0u64..cp].clone()
+            let p = auth[(cp + 1u64)..auth.len()].clone()
+            if h.len() == 0u64 || p.len() == 0u64 { Option.None } else { Option.Some((h, p)) }
+        }
+        Option.None => Option.Some((auth, "443"))
+    }
+}
+
+priv fn parse_curl_status_tail(raw: str) -> Option<HttpResp> {
+    if raw.len() < 3u64 { return Option.None }
+    let trimmed = if raw.ends_with("\r\n") {
+        raw[0u64..(raw.len() - 2u64)].clone()
+    } else if raw.ends_with("\n") {
+        raw[0u64..(raw.len() - 1u64)].clone()
+    } else {
+        raw.clone()
+    }
+    if trimmed.len() < 3u64 { return Option.None }
+    let nl_pos: Option<u64> = Option.None
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == '\n' { nl_pos = Option.Some(i) }
+    }
+    let (body, code_str): (str, str) = match nl_pos {
+        Option.Some(pos) => (trimmed[0u64..pos].clone(), trimmed[(pos + 1u64)..trimmed.len()].trim())
+        Option.None => ("", trimmed.trim())
+    }
+    if code_str.len() != 3u64 { return Option.None }
+    let acc: u64 = 0u64
+    for i in 0u64..3u64 {
+        let b = code_str.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    if acc < 100u64 || acc > 599u64 { return Option.None }
+    Option.Some(HttpResp { status: acc.to_u16(), body })
+}
+
+priv fn has_https_proxy_env() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("HTTPS_PROXY") {
+        Option.Some(v) if v.trim().len() > 0u64 => return true
+        _ => ()
+    }
+    match std.sys.Env.var("https_proxy") {
+        Option.Some(v) if v.trim().len() > 0u64 => return true
+        _ => ()
+    }
+    false
+}
+
+/// Checks whether `host` matches `NO_PROXY` / `no_proxy` bypass rules (e.g. `*`, exact host, or
+/// `.domain.tld` / `domain.tld` suffix) so `HTTPS_PROXY` + `NO_PROXY=*` can NEVER skip DNS validation!
+pub fn host_bypasses_proxy_list(host: str, no_proxy_val: str) -> bool {
+    let low_host = ascii_lower_cli(host.trim())
+    if low_host.len() == 0u64 { return false }
+    for raw_entry in no_proxy_val.split(",") {
+        let e = ascii_lower_cli(raw_entry.trim())
+        if e.len() == 0u64 { continue }
+        if e == "*" { return true }
+        // Strip optional `:port` suffix on NO_PROXY entry
+        let pat = e.split(":")[0u64].clone()
+        if pat.len() == 0u64 { continue }
+        if pat.starts_with(".") {
+            let bare = pat[1u64..pat.len()].clone()
+            if low_host == bare || low_host.ends_with(pat) { return true }
+        } else {
+            if low_host == pat || low_host.ends_with(".${pat}") { return true }
+        }
+    }
+    false
+}
+
+priv fn should_use_https_proxy_for_host(host: str) -> bool needs { std.sys.Env } {
+    if !has_https_proxy_env() { return false }
+    if std.sys.Env.var("NO_PROXY") is Option.Some(np) {
+        if host_bypasses_proxy_list(host, np) { return false }
+    }
+    if std.sys.Env.var("no_proxy") is Option.Some(np) {
+        if host_bypasses_proxy_list(host, np) { return false }
+    }
+    true
+}
+
+/// Validates that a registry-provided Git repository URL is a canonical portless public `https://`
+/// URL (no userinfo, no explicit port, no private/local host literal, AND when not routed through
+/// an HTTPS proxy, every DNS-resolved IP is globally routable!).
+pub fn validate_public_https_repo_url_cli(raw_url: str) -> Option<str> needs { std.sys.Dns, std.sys.Env } {
+    let Option.Some(norm) = bloodpool.core.normalize_https_repo_url(raw_url) else { return Option.None }
+    let Option.Some((host, port_str)) = extract_https_host_port(norm) else { return Option.None }
+    if port_str != "443" { return Option.None }
+    if validate_registry_origin("https://${host}") is Option.None { return Option.None }
+    if !should_use_https_proxy_for_host(host) {
+        let addrs = try { std.sys.Dns.resolve(host)? } catch {
+            std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. }
+            | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. }
+            | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => return Option.None
+        }
+        if addrs.len() == 0u64 { return Option.None }
+        for ip in addrs {
+            if !is_public_resolved_ip(ip) { return Option.None }
+        }
+    }
+    Option.Some(norm)
+}
+
+priv fn run_curl_https_json(
+    method: str,
+    url: str,
+    body_json: Option<str>,
+    bearer: Option<str>,
+    timeout_secs: u64,
+) -> HttpResp needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !url.starts_with("https://") || has_ctrl_or_nl_cli(url) {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "registry URL must be strict https://" }
+    }
+    let Option.Some((host, port_str)) = extract_https_host_port(url) else {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "malformed registry URL authority" }
+    }
+
+    // Connect-time DNS validation + `--resolve` pinning against DNS-rebinding & private/loopback SSRF
+    // (skipped ONLY when HTTPS_PROXY applies to this exact host after honoring NO_PROXY bypass rules!).
+    let pinned_resolve: Option<str> = Option.None
+    if !should_use_https_proxy_for_host(host) {
+        let addrs = try { std.sys.Dns.resolve(host)? } catch {
+            std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. }
+            | std.sys.DnsError.TemporaryFailure { .. } | std.sys.DnsError.ServerFailure { .. }
+            | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } => {
+                fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: "DNS lookup failed for '${host}'" }
+            }
+        }
+        if addrs.len() == 0u64 {
+            fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: "DNS lookup returned no addresses for '${host}'" }
+        }
+        let valid_ips: Vec<str> = []
+        for ip in addrs {
+            if !is_public_resolved_ip(ip) {
+                fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: "refusing non-public resolved address for '${host}'" }
+            }
+            valid_ips.push(if ip.contains(":") { "[${ip}]" } else { ip.clone() })
+        }
+        // Pass ALL validated public IPs comma-separated so curl Happy Eyeballs tries every healthy address!
+        pinned_resolve = Option.Some("${host}:${port_str}:${std.text.join(valid_ips, ",")}")
+    }
+
+    let scratch = make_scratch_dir_named("http")?
+    defer remove_tree_best_effort(scratch)
+
+    let safe_timeout = if timeout_secs == 0u64 { 30u64 } else if timeout_secs > 1800u64 { 1800u64 } else { timeout_secs }
+    let proc_timeout = safe_timeout + 10u64
+    let argv: Vec<str> = [
+        "-q", "-sS", "--globoff",
+        "--proto", "=https",
+        "--tlsv1.2",
+        "--connect-timeout", "10",
+        "--max-time", "${safe_timeout}",
+        "--max-filesize", HTTP_MAX_RESPONSE_BYTES,
+        "-H", "Accept: application/json",
+        "-H", "User-Agent: bloodpool-cli/${CLI_VERSION}",
+        "-w", "\n%{http_code}",
+    ]
+    if pinned_resolve is Option.Some(res_pin) {
+        argv.push("--resolve")
+        argv.push(res_pin)
+    }
+    if bearer is Option.Some(tok) {
+        if !is_safe_bearer_token(tok) {
+            fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "invalid bearer token charset" }
+        }
+        let cfg_path = path_join(scratch, "auth.curl")
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("header = \"Authorization: Bearer ${tok}\"\n"))?
+        argv.push("-K")
+        argv.push(cfg_path)
+    }
+    if method == "POST" {
+        argv.push("-X")
+        argv.push("POST")
+        argv.push("-H")
+        argv.push("Content-Type: application/json")
+        let body_path = path_join(scratch, "body.json")
+        let raw_body = body_json ?? "{}"
+        std.sys.Fs.write(body_path, std.bytes.of_str(raw_body))?
+        argv.push("--data-binary")
+        argv.push("@${body_path}")
+    }
+    argv.push(url.clone())
+
+    let empty_ks: [str; 0] = []
+    let empty_vs: [str; 0] = []
+    let curl_env = Option.Some(child_env_allowlisted(empty_ks, empty_vs))
+    let out = run_cmd("curl", argv, "", curl_env, proc_timeout)?
+    if exit_code_of(out.status) != 0u8 {
+        let detail = first_nonempty_output(out)
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 1i32 }, path: "HTTPS request failed: ${detail}" }
+    }
+    let Option.Some(resp) = parse_curl_status_tail(out.stdout) else {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "malformed HTTP status from curl" }
+    }
+    resp
+}
+
+pub layer RegistryHttp.Curl: RegistryHttp needs { std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    fn get_json(url: str, bearer: Option<str>, timeout_secs: u64) -> HttpResp fails { std.sys.IoError } {
+        run_curl_https_json("GET", url, Option.None, bearer, timeout_secs)?
+    }
+    fn post_json(url: str, body_json: str, bearer: Option<str>, timeout_secs: u64) -> HttpResp fails { std.sys.IoError } {
+        run_curl_https_json("POST", url, Option.Some(body_json.clone()), bearer, timeout_secs)?
+    }
+}
+
+/// Percent-encodes an arbitrary UTF-8 string for a single URL query parameter (RFC 3986 unreserved).
+pub fn url_encode_query_cli(s: str) -> str {
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(hex[(b >> 4u8).to_u64()])
+            out.push(hex[(b & 0x0fu8).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@derive(std.Json)
+priv struct ServerErrBody {
+    pub code: str = ""
+    pub message: str = ""
+    pub hint: str = ""
+}
+
+@derive(std.Json)
+priv struct ServerErrEnvelope {
+    pub error: Option<ServerErrBody> = Option.None
+    pub code: str = ""
+    pub message: str = ""
+}
+
+/// Extracts a clean structured error from a non-2xx Bloodpool server JSON response.
+pub fn parse_server_api_error(resp: HttpResp, fallback_code: str) -> CliErrorDetail {
+    let parsed: Option<ServerErrEnvelope> = try {
+        Option.Some(std.json.decode<ServerErrEnvelope>(resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    if parsed is Option.Some(env) {
+        if env.error is Option.Some(eb) {
+            if eb.code.len() > 0u64 || eb.message.len() > 0u64 {
+                return CliErrorDetail {
+                    code: if eb.code.len() > 0u64 { sanitize_terminal_line(eb.code) } else { fallback_code.clone() },
+                    message: if eb.message.len() > 0u64 { eb.message } else { "registry returned HTTP ${resp.status}" },
+                    hint: eb.hint,
+                }
+            }
+        }
+        if env.code.len() > 0u64 || env.message.len() > 0u64 {
+            return CliErrorDetail {
+                code: if env.code.len() > 0u64 { sanitize_terminal_line(env.code) } else { fallback_code.clone() },
+                message: if env.message.len() > 0u64 { env.message } else { "registry returned HTTP ${resp.status}" },
+                hint: "",
+            }
+        }
+    }
+    CliErrorDetail {
+        code: fallback_code.clone(),
+        message: "registry returned HTTP ${resp.status}",
+        hint: "verify network connectivity and `--registry` origin",
+    }
+}
+
+priv fn pad2_cli(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad4_cli(v: i64) -> str {
+    if v < 10i64 { "000${v}" }
+    else if v < 100i64 { "00${v}" }
+    else if v < 1000i64 { "0${v}" }
+    else { "${v}" }
+}
+
+/// Formats a Unix epoch timestamp (seconds) as strict RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_epoch_cli(epoch: i64) -> str {
+    if epoch <= 0i64 { return "" }
+    let secs_per_day: i64 = 86_400i64
+    let days = epoch / secs_per_day
+    let rem = epoch % secs_per_day
+    let hour = rem / 3600i64
+    let min = (rem % 3600i64) / 60i64
+    let sec = rem % 60i64
+    let z = days + 719_468i64
+    let era = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let yr = y + (if m <= 2i64 { 1i64 } else { 0i64 })
+    "${pad4_cli(yr)}-${pad2_cli(m)}-${pad2_cli(d)}T${pad2_cli(hour)}:${pad2_cli(min)}:${pad2_cli(sec)}Z"
+}
+
+pub fn random_hex_cli(num_bytes: u64) -> Option<str> needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(num_bytes)? } catch { std.os.Errno { .. } => return Option.None }
+    Option.Some(std.enc.hex_str(raw.view_of()))
+}
+
+pub fn random_base64url_cli(num_bytes: u64) -> Option<str> needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(num_bytes)? } catch { std.os.Errno { .. } => return Option.None }
+    Option.Some(std.enc.base64_str(raw.view_of(), std.enc.Base64.UrlNoPad))
+}
+
+/// Computes RFC 7636 S256 PKCE code challenge (`BASE64URL-NOPAD(SHA256(verifier))`, always 43 chars).
+pub fn compute_pkce_s256_cli(code_verifier: str) -> str {
+    let bytes = std.bytes.of_str(code_verifier)
+    let digest = std.crypto.sha256(bytes.view_of())
+    std.enc.base64_str(digest, std.enc.Base64.UrlNoPad)
+}
+
+/// Validates and normalizes an OpenSSH `ssh-ed25519` public key per RFC 8709 (51-byte wire blob).
+pub fn normalize_ssh_ed25519_pubkey_cli(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 || trimmed.len() > 512u64 || has_ctrl_or_nl_cli(trimmed) {
+        return Option.None
+    }
+    let parts: Vec<str> = []
+    for tok in trimmed.split(" ") {
+        let t = tok.trim()
+        if t.len() > 0u64 { parts.push(t) }
+    }
+    if parts.len() < 2u64 || parts[0u64] != "ssh-ed25519" {
+        return Option.None
+    }
+    let decoded = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(parts[1u64]).view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return Option.None
+    }
+    if decoded.len() != 51u64 { return Option.None }
+    let hdr: [u8; 19] = [
+        0u8, 0u8, 0u8, 11u8,
+        's', 's', 'h', '-', 'e', 'd', '2', '5', '5', '1', '9',
+        0u8, 0u8, 0u8, 32u8,
+    ]
+    for i in 0u64..19u64 {
+        if decoded[i] != hdr[i] { return Option.None }
+    }
+    Option.Some("ssh-ed25519 ${std.enc.base64_str(decoded.view_of(), std.enc.Base64.Standard)}")
+}
+
+pub fn is_valid_sshsig_principal_cli(p: str) -> bool {
+    if p.len() < 3u64 || p.len() > 128u64 { return false }
+    for i in 0u64..p.len() {
+        let b = p.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '@' || b == '.' || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Per-registry stored CLI bearer credential (`~/.config/bloodpool/credentials.json`, mode 0600).
+@derive(std.Eq, std.Show, std.Json)
+pub struct StoredCredential {
+    pub registry: str
+    pub scope: str
+    pub token: str
+    pub expires_at_epoch: i64
+}
+
+@derive(std.Json)
+priv struct CredentialsFile {
+    pub schema_version: u64
+    pub entries: Vec<StoredCredential>
+}
+
+/// Resolves the private credentials directory (`$BLOODPOOL_CONFIG_DIR` > `$XDG_CONFIG_HOME/bloodpool` > `$HOME/.config/bloodpool`).
+pub fn resolve_credentials_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODPOOL_CONFIG_DIR") is Option.Some(d) {
+        if d.trim().len() > 0u64 { return Option.Some(d.trim()) }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is Option.Some(xdg) {
+        if xdg.trim().len() > 0u64 { return Option.Some(path_join(xdg.trim(), "bloodpool")) }
+    }
+    if std.sys.Env.var("HOME") is Option.Some(home) {
+        if home.trim().len() > 0u64 {
+            return Option.Some(path_join(path_join(home.trim(), ".config"), "bloodpool"))
+        }
+    }
+    Option.None
+}
+
+/// Reads and strictly validates `credentials.json`: ONLY `NotFound` yields an empty `CredentialsFile`;
+/// symlinks, insecure permissions (> 0600), I/O errors, or corrupt JSON fail loudly so callers NEVER
+/// silently overwrite and lose credentials for other registries!
+priv fn load_credentials_file_strict(path: str) -> CredentialsFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = std.sys.Fs.exists(path)?
+    if !exists { return CredentialsFile { schema_version: 1u64, entries: [] } }
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is std.sys.FileKind.File) {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "credentials path '${path}' is not a regular file" }
+    }
+    if st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 {
+        fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: "credentials file '${path}' has insecure permissions (run `chmod 600 ${path}`)" }
+    }
+    let txt = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "credentials file '${path}' is not valid UTF-8" }
+        e => fail e
+    }
+    let cf = try { std.json.decode<CredentialsFile>(txt)? } catch {
+        std.json.Bad { .. } => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "credentials file '${path}' contains corrupt or incomplete JSON (refusing to overwrite)" }
+    }
+    if cf.schema_version != 1u64 {
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "credentials file '${path}' has unsupported schema_version=${cf.schema_version} (upgrade bloodpool CLI)" }
+    }
+    cf
+}
+
+/// Ensures private credentials directory exists as a real `0700` directory (never a symlink or group/world-accessible dir!).
+priv fn ensure_private_credentials_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = path_parent(dir)
+    if parent.len() > 0u64 && !std.sys.Fs.exists(parent)? {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    if std.sys.Fs.exists(dir)? {
+        let st = std.sys.Fs.stat(dir)?
+        if !(st.kind is std.sys.FileKind.Dir) {
+            fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: dir.clone() }
+        }
+        if st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 {
+            fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: "config dir '${dir}' has insecure permissions (run `chmod 700 ${dir}`)" }
+        }
+    } else {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    }
+}
+
+/// Atomically writes `content` to `dest_path` with explicit POSIX mode `0600` using a unique
+/// sibling temp file (`CreateNew` + `sync` + `rename_os` + `sync_dir_os`) so replaced files can
+/// never keep loose permissions or be left partially truncated on crash!
+priv fn write_file_atomic_0600(dir: str, dest_path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("credentials.json")
+    let tmp_path = path_join(dir, ".credentials.${pid}.${nonce}.tmp")
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let fd = std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.CreateNew, 384u32)?
+    let w_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if w_err is Option.Some(err) {
+        let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp_path))?; true } catch { std.sys.IoError { .. } => false }
+        fail err
+    }
+    try {
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(dest_path))?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp_path))?; true } catch { std.sys.IoError { .. } => false }
+            fail e
+        }
+    }
+    let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Loads the stored credential for `registry`. Returns `Option.None` ONLY when no credential exists;
+/// propagates `std.sys.IoError` on corrupt JSON, unsupported schema, or insecure file permissions!
+pub fn load_stored_credential(registry: str) -> Option<StoredCredential> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let Option.Some(dir) = resolve_credentials_dir() else { return Option.None }
+    let path = path_join(dir, "credentials.json")
+    let cf = load_credentials_file_strict(path)?
+    for e in cf.entries {
+        if e.registry == registry && is_safe_bearer_token(e.token) {
+            return Option.Some(e.clone())
+        }
+    }
+    Option.None
+}
+
+/// Atomically and exclusively (advisory-flocked) persists a per-registry CLI credential inside a
+/// `0700` directory with explicit `0600` temp-file + atomic rename (refusing symlinks, loose
+/// existing permissions, and corrupt JSON so existing entries for other registries are never lost!).
+pub fn save_stored_credential(cred: StoredCredential) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let Option.Some(dir) = resolve_credentials_dir() else {
+        fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: "cannot determine config directory (set HOME or XDG_CONFIG_HOME)" }
+    }
+    ensure_private_credentials_dir(dir)?
+    let lock_path = path_join(dir, "credentials.lock")
+    let lock_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
+    let locked = try { std.sys.Fs.lock(lock_fd, std.os.FlockMode.Exclusive)?; true } catch {
+        e => {
+            let _ = try { std.sys.Fs.close(move lock_fd)?; true } catch { std.sys.IoError { .. } => false }
+            fail e
+        }
+    }
+    let _ = locked
+    let path = path_join(dir, "credentials.json")
+    let op_err: Option<std.sys.IoError> = try {
+        let cf = load_credentials_file_strict(path)?
+        let next_entries: Vec<StoredCredential> = []
+        for e in cf.entries {
+            if e.registry != cred.registry {
+                next_entries.push(e.clone())
+            }
+        }
+        next_entries.push(cred.clone())
+        let encoded = std.json.encode(CredentialsFile { schema_version: 1u64, entries: next_entries })
+        write_file_atomic_0600(dir, path, "${encoded}\n")?
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+    let _ = try { std.sys.Fs.lock(lock_fd, std.os.FlockMode.Unlock)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.close(move lock_fd)?; true } catch { std.sys.IoError { .. } => false }
+    if op_err is Option.Some(err) { fail err }
+}
+
+pub fn remove_stored_credential(registry: str, expected_token: Option<str> = Option.None) -> bool needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let Option.Some(dir) = resolve_credentials_dir() else { return false }
+    let path = path_join(dir, "credentials.json")
+    if !std.sys.Fs.exists(path)? { return false }
+    ensure_private_credentials_dir(dir)?
+    let lock_path = path_join(dir, "credentials.lock")
+    let lock_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
+    let locked = try { std.sys.Fs.lock(lock_fd, std.os.FlockMode.Exclusive)?; true } catch {
+        e => {
+            let _ = try { std.sys.Fs.close(move lock_fd)?; true } catch { std.sys.IoError { .. } => false }
+            fail e
+        }
+    }
+    let _ = locked
+    let removed = false
+    let op_err: Option<std.sys.IoError> = try {
+        let cf = load_credentials_file_strict(path)?
+        let next_entries: Vec<StoredCredential> = []
+        for e in cf.entries {
+            let token_ok = match expected_token {
+                Option.Some(want) => e.token == want
+                Option.None => true
+            }
+            if e.registry == registry && token_ok {
+                removed = true
+            } else {
+                next_entries.push(e.clone())
+            }
+        }
+        if removed {
+            let encoded = std.json.encode(CredentialsFile { schema_version: 1u64, entries: next_entries })
+            write_file_atomic_0600(dir, path, "${encoded}\n")?
+        }
+        Option.None
+    } catch {
+        e => Option.Some(e)
+    }
+    let _ = try { std.sys.Fs.lock(lock_fd, std.os.FlockMode.Unlock)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.close(move lock_fd)?; true } catch { std.sys.IoError { .. } => false }
+    if op_err is Option.Some(err) { fail err }
+    removed
+}

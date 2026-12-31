@@ -1,0 +1,27 @@
+Package {
+    name: "bloodpool.core"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "semver", source: .Blood }
+        Dep {
+            name: "bluet.shellquote"
+            source: .Git {
+                url: "https://github.com/bluet/shellquote.blood"
+                tag: "v0.1.0"
+                hash: "blake3:ed7299cd9584c00f9da64c1023a71a1038162a0afd669e2bff25449019fc69d2"
+            }
+            caps: []
+        }
+        Dep {
+            name: "bluet.blood_manifest"
+            source: .Git {
+                url: "https://github.com/bluet/blood_manifest.blood"
+                tag: "v0.1.0"
+                hash: "blake3:3d44c24d7c6931c7754ade55ed1b5640b8ecbd98761517e219032af6608da786"
+            }
+            caps: []
+        }
+    ]
+}

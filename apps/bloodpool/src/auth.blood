@@ -1,0 +1,1322 @@
+namespace bloodpool.cli
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AuthKeyItemCli {
+    pub id: i64 = 0i64
+    pub principal: str = ""
+    pub public_key: str = ""
+    pub verified_at_epoch: i64 = 0i64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AuthVcsAccountCli {
+    pub id: i64 = 0i64
+    pub instance_origin: str = ""
+    pub subject_kind: str = ""
+    pub subject_id: str = ""
+    pub login: str = ""
+    /// Required (no default) so responses omitting `is_public` fail closed instead of silently displaying `private`.
+    pub is_public: bool
+    pub verified_at_epoch: i64 = 0i64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AuthOidcPolicyCli {
+    pub id: i64 = 0i64
+    pub package_id: i64 = 0i64
+    pub blood_name: str = ""
+    pub slug: str = ""
+    pub operation: str = ""
+    pub vcs_instance_origin: str = ""
+    pub immutable_owner_id: str = ""
+    pub immutable_repo_id: str = ""
+    pub workflow_path: str = ""
+    pub ref_prefix: str = ""
+    pub verified_at_epoch: i64 = 0i64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AuthReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: Option<CliErrorDetail>
+    pub action: str
+    pub registry: str
+    pub scope: str = ""
+    pub status: str = ""
+    pub session_expires_at_epoch: i64 = 0i64
+    pub session_expires_at_utc: str = ""
+    pub ssh_key_count: u64 = 0u64
+    pub oidc_policy_count: i64 = 0i64
+    pub keys: Vec<AuthKeyItemCli> = []
+    pub revoked_key_id: Option<i64> = Option.None
+    pub vcs_accounts: Vec<AuthVcsAccountCli> = []
+    pub revoked_account_id: Option<i64> = Option.None
+    pub oidc_policies: Vec<AuthOidcPolicyCli> = []
+    pub revoked_policy_id: Option<i64> = Option.None
+    pub message: str = ""
+}
+
+@derive(std.Json)
+priv struct CliAuthTokenReq {
+    pub code: str
+    pub code_verifier: str
+    pub redirect_uri: str
+    pub label: str = ""
+}
+
+@derive(std.Json)
+priv struct CliAuthTokenResp {
+    pub ok: bool = false
+    pub token: str = ""
+    pub scope: str = ""
+    pub expires_at_epoch: i64 = 0i64
+}
+
+@derive(std.Json)
+priv struct CliAuthStatusResp {
+    pub ok: bool = false
+    pub scope: str = ""
+    pub status: str = ""
+    pub session_expires_at_epoch: i64 = 0i64
+    pub ssh_key_count: u64 = 0u64
+    pub oidc_policy_count: i64 = 0i64
+}
+
+@derive(std.Json)
+priv struct CliKeyListResp {
+    pub ok: bool = false
+    pub scope: str = ""
+    pub keys: Vec<AuthKeyItemCli> = []
+}
+
+@derive(std.Json)
+priv struct CliAddKeyReq {
+    pub public_key: str
+    pub principal: str = ""
+}
+
+@derive(std.Json)
+priv struct CliAddKeyResp {
+    pub ok: bool = false
+    pub scope: str = ""
+    pub key: AuthKeyItemCli = AuthKeyItemCli {}
+}
+
+@derive(Copy, std.Json)
+priv struct CliRevokeKeyReq {
+    pub key_id: i64
+}
+
+@derive(Copy, std.Json)
+priv struct CliRevokeKeyResp {
+    pub ok: bool = false
+    pub key_id: i64 = 0i64
+    pub revoked_at_epoch: i64 = 0i64
+}
+
+@derive(std.Json)
+priv struct CliVcsListResp {
+    pub ok: bool = false
+    pub scope: str = ""
+    /// Required (no default) so truncated `{"ok":true}` responses fail closed instead of reporting 0 accounts.
+    pub accounts: Vec<AuthVcsAccountCli>
+}
+
+@derive(Copy, std.Json)
+priv struct CliSetVcsVisReq {
+    pub account_id: i64
+    pub is_public: bool
+}
+
+@derive(std.Json)
+priv struct CliSetVcsVisAccount {
+    pub id: i64 = 0i64
+    pub instance_origin: str = ""
+    pub subject_kind: str = ""
+    pub subject_id: str = ""
+    pub login: str = ""
+    pub is_public: Option<bool> = Option.None
+    pub verified_at_epoch: i64 = 0i64
+}
+
+@derive(std.Json)
+priv struct CliSetVcsVisResp {
+    pub ok: bool = false
+    pub account: CliSetVcsVisAccount = CliSetVcsVisAccount {}
+}
+
+@derive(Copy, std.Json)
+priv struct CliRevokeVcsReq {
+    pub account_id: i64
+}
+
+@derive(Copy, std.Json)
+priv struct CliRevokeVcsResp {
+    pub ok: bool = false
+    pub account_id: i64 = 0i64
+    pub revoked_at_epoch: i64 = 0i64
+    pub sessions_revoked: Option<bool> = Option.None
+}
+
+@derive(std.Json)
+priv struct CliOidcListResp {
+    pub ok: bool = false
+    pub scope: str = ""
+    /// Required (no default) so truncated `{"ok":true}` responses fail closed instead of hiding active policies.
+    pub policies: Vec<AuthOidcPolicyCli>
+}
+
+@derive(std.Json)
+priv struct CliAddOidcReq {
+    pub package: str
+    pub operation: str = "publish"
+    pub vcs_instance_origin: str = "https://github.com"
+    pub immutable_owner_id: str
+    pub immutable_repo_id: str
+    pub workflow_path: str
+    pub ref_prefix: str = "refs/tags/"
+}
+
+@derive(std.Json)
+priv struct CliAddOidcResp {
+    pub ok: bool = false
+    pub scope: str = ""
+    pub policy: AuthOidcPolicyCli = AuthOidcPolicyCli {}
+}
+
+@derive(Copy, std.Json)
+priv struct CliRevokeOidcReq {
+    pub policy_id: i64
+}
+
+@derive(Copy, std.Json)
+priv struct CliRevokeOidcResp {
+    pub ok: bool = false
+    pub policy_id: i64 = 0i64
+    pub revoked_at_epoch: i64 = 0i64
+}
+
+priv fn auth_err_report(action: str, registry: str, exit_code: u8, err: CliErrorDetail) -> AuthReport {
+    AuthReport {
+        schema_version: 1u64,
+        ok: false,
+        exit_code,
+        error: Option.Some(err.clone()),
+        action: action.clone(),
+        registry: registry.clone(),
+    }
+}
+
+priv fn hex_nibble_cli(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { Option.Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { Option.Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { Option.Some(b - 'A' + 10u8) }
+    else { Option.None }
+}
+
+/// Decodes `%XX` and `+` in a single URL query component.
+pub fn url_decode_query_cli(s: str) -> str {
+    let out: Vec<u8> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '+' {
+            out.push(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < n {
+            match (hex_nibble_cli(s.byte(i + 1u64)), hex_nibble_cli(s.byte(i + 2u64))) {
+                (Option.Some(hi), Option.Some(lo)) => {
+                    out.push((hi << 4u8) | lo)
+                    i += 3u64
+                }
+                _ => {
+                    out.push(b)
+                    i += 1u64
+                }
+            }
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses an HTTP/1.x request line on the local RFC 8252 loopback listener (`GET /callback?code=...&state=... HTTP/1.1`).
+/// Returns `Option.Some((code, state))` ONLY for `GET /callback?...` with non-empty `code` and `state`.
+pub fn parse_loopback_callback_request(raw_http: str) -> Option<(str, str)> {
+    let first_line = raw_http.split("\r\n")[0u64].split("\n")[0u64].trim()
+    let parts = first_line.split(" ")
+    if parts.len() < 2u64 || parts[0u64] != "GET" {
+        return Option.None
+    }
+    let target = parts[1u64]
+    if !target.starts_with("/callback?") {
+        return Option.None
+    }
+    let q = target[10u64..target.len()].clone()
+    let code = ""
+    let state = ""
+    for kv in q.split("&") {
+        let eq_pos: Option<u64> = Option.None
+        for i in 0u64..kv.len() {
+            if kv.byte(i) == '=' { eq_pos = Option.Some(i); break }
+        }
+        if eq_pos is Option.Some(ep) {
+            let k = url_decode_query_cli(kv[0u64..ep].clone())
+            let v = url_decode_query_cli(kv[(ep + 1u64)..kv.len()].clone())
+            if k == "code" { code = v.trim() }
+            else if k == "state" { state = v.trim() }
+        }
+    }
+    if code.len() > 0u64 && state.len() > 0u64 {
+        Option.Some((code, state))
+    } else {
+        Option.None
+    }
+}
+
+/// Best-effort OS browser opener (`open` on macOS, `xdg-open` on Linux with GUI display vars);
+/// never fails headless sessions!
+priv fn try_open_browser(url: str) needs { std.sys.Env, std.sys.Process } {
+    if !url.starts_with("https://") || has_ctrl_or_nl_cli(url) { return }
+    let gui_ks: Vec<str> = []
+    let gui_vs: Vec<str> = []
+    let gui_names: [str; 4] = ["DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"]
+    for gn in gui_names {
+        if std.sys.Env.var(gn) is Option.Some(gv) {
+            if gv.len() > 0u64 {
+                gui_ks.push(gn.clone())
+                gui_vs.push(gv)
+            }
+        }
+    }
+    let env = Option.Some(child_env_allowlisted(gui_ks.view_of(), gui_vs.view_of()))
+    let mac_ok = try {
+        let o = run_cmd("open", [url.clone()], "", env, 5u64)?
+        exit_code_of(o.status) == 0u8
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mac_ok {
+        let _ = try {
+            let _ = run_cmd("xdg-open", [url.clone()], "", env, 5u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv fn send_loopback_html(conn: std.os.Fd, status_line: str, title: str, body_msg: str) needs { std.sys.Net } {
+    let html = "<!doctype html><meta charset=\"utf-8\"><title>${title}</title><body style=\"font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:1.5rem;\"><h1>${title}</h1><p>${body_msg}</p></body>"
+    let resp = "HTTP/1.1 ${status_line}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ${html.len()}\r\n\r\n${html}"
+    let _ = try { std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Reads HTTP request bytes from a non-blocking loopback connection until a complete request line
+/// (`\n`) arrives, EOF, 8192 bytes, or the 5-second per-connection deadline expires!
+priv fn read_loopback_request_bounded(conn: std.os.Fd) -> str needs { std.sys.Clock, std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let deadline_ns = std.sys.Clock.now() + 5_000_000_000u64
+    while buf.len() < 8192u64 && std.sys.Clock.now() < deadline_ns {
+        let rem = 8192u64 - buf.len()
+        let got: i64 = try {
+            std.sys.Net.recv_upto(conn, mut buf, rem)?.to_i64()
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.WouldBlock { -1i64 } else { 0i64 }
+            }
+        }
+        if got == 0i64 { break }
+        if got < 0i64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
+            continue
+        }
+        // Stop as soon as the HTTP request line (or headers) has landed cleanly!
+        let cur = std.text.from_utf8_lossy(buf.view_of())
+        if cur.contains("\n") {
+            return cur
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn wait_for_loopback_callback(
+    listener: std.os.Fd,
+    expected_state: str,
+) -> Option<str> needs { std.sys.Clock, std.sys.Net } {
+    // Non-blocking accept loop bounded by the server's 600s OAuth state TTL (never hangs forever!).
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let deadline_ns = std.sys.Clock.now() + 600_000_000_000u64
+    let handled: u64 = 0u64
+    while handled < 16u64 && std.sys.Clock.now() < deadline_ns {
+        let conn_opt: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+                    Option.None
+                } else {
+                    return Option.None
+                }
+            }
+        }
+        let Option.Some(conn) = conn_opt else { continue }
+        handled += 1u64
+        let raw_req = read_loopback_request_bounded(conn)
+        if raw_req.len() == 0u64 {
+            let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
+            continue
+        }
+        match parse_loopback_callback_request(raw_req) {
+            Option.Some((code, state)) => {
+                if state != expected_state {
+                    send_loopback_html(conn, "400 Bad Request", "Bloodpool Login Rejected", "OAuth state mismatch. Waiting for valid browser callback.")
+                    let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
+                    continue
+                }
+                send_loopback_html(conn, "200 OK", "Bloodpool Authorization Received", "Authorization received! Return to your terminal to complete sign-in.")
+                let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
+                return Option.Some(code)
+            }
+            Option.None => {
+                send_loopback_html(conn, "404 Not Found", "Not Found", "Waiting for Bloodpool OAuth callback at <code>/callback</code>.")
+                let _ = try { std.sys.Net.close(move conn)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn run_auth_login(args: AuthCliArgs) -> AuthReport needs {
+    RegistryHttp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio
+} {
+    let reg = args.global.registry.clone()
+    let Option.Some(verifier) = random_base64url_cli(32u64) else {
+        return auth_err_report("auth login", reg, 1u8, CliErrorDetail { code: "rng_failed", message: "failed to generate PKCE verifier", hint: "retry shortly" })
+    }
+    let Option.Some(client_state) = random_hex_cli(32u64) else {
+        return auth_err_report("auth login", reg, 1u8, CliErrorDetail { code: "rng_failed", message: "failed to generate OAuth state", hint: "retry shortly" })
+    }
+    let challenge = compute_pkce_s256_cli(verifier)
+
+    let bind_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }
+    let listener = try { std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth login", reg, 1u8, CliErrorDetail {
+                code: "loopback_bind_failed",
+                message: "failed to bind local OAuth callback listener on 127.0.0.1 (${kind}): ${path}",
+                hint: "ensure local loopback TCP sockets are permitted",
+            })
+        }
+    }
+    let port = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try { std.sys.Net.close(move listener)?; true } catch { std.sys.IoError { .. } => false }
+            return auth_err_report("auth login", reg, 1u8, CliErrorDetail {
+                code: "loopback_port_failed",
+                message: "failed to inspect local OAuth callback port (${kind})",
+                hint: "retry `bloodpool auth login`",
+            })
+        }
+    }
+    if port < 1024u16 {
+        let _ = try { std.sys.Net.close(move listener)?; true } catch { std.sys.IoError { .. } => false }
+        return auth_err_report("auth login", reg, 1u8, CliErrorDetail {
+            code: "loopback_privileged_port",
+            message: "OS assigned privileged loopback port ${port} (< 1024)",
+            hint: "retry `bloodpool auth login`",
+        })
+    }
+    let redirect_uri = "http://127.0.0.1:${port}/callback"
+    let login_url = "${reg}/auth/login?code_challenge=${challenge}&redirect_uri=${url_encode_query_cli(redirect_uri)}&client_state=${client_state}"
+
+    std.sys.Stdio.eprintln("Open this URL in your browser to sign in to ${reg}:\n  ${login_url}")
+    std.sys.Stdio.eprintln("Waiting for OAuth callback on ${redirect_uri} ...")
+    if !args.global.json && (std.sys.Env.var("BLOODPOOL_NO_BROWSER") is Option.None) {
+        try_open_browser(login_url)
+    }
+
+    let code_opt = wait_for_loopback_callback(listener, client_state)
+    let _ = try { std.sys.Net.close(move listener)?; true } catch { std.sys.IoError { .. } => false }
+    let Option.Some(code) = code_opt else {
+        return auth_err_report("auth login", reg, 1u8, CliErrorDetail {
+            code: "oauth_callback_failed",
+            message: "did not receive a valid OAuth callback with matching `state`",
+            hint: "restart `bloodpool auth login` and complete sign-in in the same browser",
+        })
+    }
+
+    let label = std.sys.Env.var("USER") ?? "bloodpool-cli"
+    let tok_body = std.json.encode(CliAuthTokenReq {
+        code, code_verifier: verifier, redirect_uri, label,
+    })
+    let tok_resp = try { RegistryHttp.post_json("${reg}/v1/auth/token", tok_body, Option.None, 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth login", reg, 1u8, CliErrorDetail {
+                code: "token_exchange_network_error",
+                message: "failed to exchange OAuth code at ${reg}/v1/auth/token (${kind}): ${path}",
+                hint: "check network connectivity and retry `bloodpool auth login`",
+            })
+        }
+    }
+    if tok_resp.status != 200u16 {
+        return auth_err_report("auth login", reg, 1u8, parse_server_api_error(tok_resp, "token_exchange_failed"))
+    }
+    let decoded: Option<CliAuthTokenResp> = try {
+        Option.Some(std.json.decode<CliAuthTokenResp>(tok_resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(tok_doc) = decoded else {
+        return auth_err_report("auth login", reg, 1u8, CliErrorDetail {
+            code: "invalid_token_response",
+            message: "registry returned malformed JSON from /v1/auth/token",
+            hint: "retry `bloodpool auth login`",
+        })
+    }
+    if !tok_doc.ok || !tok_doc.token.starts_with("bp_tok_") || tok_doc.scope.len() == 0u64 {
+        return auth_err_report("auth login", reg, 1u8, CliErrorDetail {
+            code: "invalid_token_response",
+            message: "registry response did not contain a valid CLI session token",
+            hint: "retry `bloodpool auth login`",
+        })
+    }
+    let saved_ok = try {
+        save_stored_credential(StoredCredential {
+            registry: reg.clone(),
+            scope: tok_doc.scope.clone(),
+            token: tok_doc.token,
+            expires_at_epoch: tok_doc.expires_at_epoch,
+        })?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth login", reg, 1u8, CliErrorDetail {
+                code: "credential_save_failed",
+                message: "signed in as '${tok_doc.scope}', but failed to save credentials (${kind}): ${path}",
+                hint: "check permissions on ~/.config/bloodpool/credentials.json",
+            })
+        }
+    }
+    let _ = saved_ok
+    AuthReport {
+        schema_version: 1u64,
+        ok: true,
+        exit_code: 0u8,
+        error: Option.None,
+        action: "auth login",
+        registry: reg,
+        scope: tok_doc.scope.clone(),
+        status: "claimed",
+        session_expires_at_epoch: tok_doc.expires_at_epoch,
+        session_expires_at_utc: format_utc_epoch_cli(tok_doc.expires_at_epoch),
+        message: "authenticated scope '${tok_doc.scope}'; next enroll an Ed25519 key with `bloodpool auth key add ~/.ssh/id_ed25519.pub`",
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct CliLogoutResp {
+    pub ok: bool = false
+    pub revoked: bool = false
+}
+
+priv fn load_cred_or_auth_err(
+    action: str,
+    reg: str,
+) -> (Option<StoredCredential>, Option<AuthReport>) needs { std.sys.Env, std.sys.Fs } {
+    let cred_opt = try { load_stored_credential(reg)? } catch {
+        std.sys.IoError { kind, path } => {
+            return (Option.None, Option.Some(auth_err_report(action, reg, 1u8, CliErrorDetail {
+                code: "credential_store_error",
+                message: "failed to read local credential store (${kind}): ${path}",
+                hint: "fix permissions (`chmod 600`) or repair/remove the corrupt credentials file before retrying",
+            })))
+        }
+    }
+    (cred_opt, Option.None)
+}
+
+priv fn run_auth_status(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth status", reg)
+    if cred_err is Option.Some(rep) { return rep }
+    let Option.Some(cred) = cred_opt else {
+        return auth_err_report("auth status", reg, 1u8, CliErrorDetail {
+            code: "not_logged_in",
+            message: "no stored CLI session found for ${reg}",
+            hint: "run `bloodpool auth login` to authenticate via GitHub OAuth",
+        })
+    }
+    let resp = try { RegistryHttp.get_json("${reg}/v1/auth/status", Option.Some(cred.token), 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth status", reg, 1u8, CliErrorDetail {
+                code: "registry_unreachable",
+                message: "failed to query auth status (${kind}): ${path}",
+                hint: "check network connectivity and retry",
+            })
+        }
+    }
+    if resp.status != 200u16 {
+        return auth_err_report("auth status", reg, 1u8, parse_server_api_error(resp, "auth_status_failed"))
+    }
+    let decoded: Option<CliAuthStatusResp> = try {
+        Option.Some(std.json.decode<CliAuthStatusResp>(resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return auth_err_report("auth status", reg, 1u8, CliErrorDetail {
+            code: "invalid_auth_status_json",
+            message: "registry returned malformed JSON from /v1/auth/status",
+            hint: "retry shortly",
+        })
+    }
+    if !doc.ok || doc.scope.len() == 0u64 {
+        return auth_err_report("auth status", reg, 1u8, CliErrorDetail {
+            code: "invalid_auth_status_response",
+            message: "registry /v1/auth/status response did not confirm an active session",
+            hint: "re-authenticate with `bloodpool auth login`",
+        })
+    }
+    AuthReport {
+        schema_version: 1u64,
+        ok: true,
+        exit_code: 0u8,
+        error: Option.None,
+        action: "auth status",
+        registry: reg,
+        scope: doc.scope,
+        status: doc.status,
+        session_expires_at_epoch: doc.session_expires_at_epoch,
+        session_expires_at_utc: format_utc_epoch_cli(doc.session_expires_at_epoch),
+        ssh_key_count: doc.ssh_key_count,
+        oidc_policy_count: doc.oidc_policy_count,
+        message: "active CLI session",
+    }
+}
+
+priv fn run_auth_logout(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let remote_revoked = false
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth logout", reg)
+    if cred_err is Option.Some(rep) { return rep }
+    if cred_opt is Option.Some(cred) {
+        let resp = try { RegistryHttp.post_json("${reg}/v1/auth/logout", "{}", Option.Some(cred.token), 15u64)? } catch {
+            std.sys.IoError { kind, path } => {
+                return auth_err_report("auth logout", reg, 1u8, CliErrorDetail {
+                    code: "logout_remote_failed",
+                    message: "failed to revoke remote CLI session (${kind}): ${path}; local credentials preserved so you can retry",
+                    hint: "retry `bloodpool auth logout` once the registry is reachable",
+                })
+            }
+        }
+        // Only treat confirmed 200 `{ok:true, revoked:true}` or 401 (already revoked/expired) as safe to delete local credentials!
+        if resp.status == 200u16 {
+            let decoded: Option<CliLogoutResp> = try {
+                Option.Some(std.json.decode<CliLogoutResp>(resp.body.trim())?)
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            let confirmed = match decoded {
+                Option.Some(d) => d.ok && d.revoked
+                Option.None => false
+            }
+            if !confirmed {
+                return auth_err_report("auth logout", reg, 1u8, CliErrorDetail {
+                    code: "logout_remote_unconfirmed",
+                    message: "registry returned HTTP 200 from /v1/auth/logout without confirming `{ok:true, revoked:true}`; local credentials preserved",
+                    hint: "verify `--registry ${reg}` and retry `bloodpool auth logout`",
+                })
+            }
+            remote_revoked = true
+        } else if resp.status != 401u16 {
+            let serr = parse_server_api_error(resp, "logout_remote_failed")
+            return auth_err_report("auth logout", reg, 1u8, CliErrorDetail {
+                code: "logout_remote_failed",
+                message: "remote session revocation failed (${serr.message}); local credentials preserved so you can retry",
+                hint: "retry `bloodpool auth logout` shortly",
+            })
+        }
+    }
+    let local_removed = try { remove_stored_credential(reg)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth logout", reg, 1u8, CliErrorDetail {
+                code: "credential_remove_failed",
+                message: "failed to remove local credentials (${kind}): ${path}",
+                hint: "remove credentials manually from ~/.config/bloodpool/credentials.json",
+            })
+        }
+    }
+    let msg = if remote_revoked && local_removed {
+        "revoked remote CLI session and cleared local credentials"
+    } else if local_removed {
+        "cleared local credentials (remote session was already expired or revoked)"
+    } else {
+        "no stored credentials found for ${reg}"
+    }
+    AuthReport {
+        schema_version: 1u64,
+        ok: true,
+        exit_code: 0u8,
+        error: Option.None,
+        action: "auth logout",
+        registry: reg,
+        message: msg,
+    }
+}
+
+priv fn run_auth_key_list(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth key list", reg)
+    if cred_err is Option.Some(rep) { return rep }
+    let Option.Some(cred) = cred_opt else {
+        return auth_err_report("auth key list", reg, 1u8, CliErrorDetail {
+            code: "not_logged_in",
+            message: "no stored CLI session found for ${reg}",
+            hint: "run `bloodpool auth login` first",
+        })
+    }
+    let resp = try { RegistryHttp.get_json("${reg}/v1/auth/keys", Option.Some(cred.token), 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth key list", reg, 1u8, CliErrorDetail {
+                code: "registry_unreachable",
+                message: "failed to list SSH keys (${kind}): ${path}",
+                hint: "check network connectivity and retry",
+            })
+        }
+    }
+    if resp.status != 200u16 {
+        return auth_err_report("auth key list", reg, 1u8, parse_server_api_error(resp, "key_list_failed"))
+    }
+    let decoded: Option<CliKeyListResp> = try {
+        Option.Some(std.json.decode<CliKeyListResp>(resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return auth_err_report("auth key list", reg, 1u8, CliErrorDetail {
+            code: "invalid_key_list_json",
+            message: "registry returned malformed JSON from /v1/auth/keys",
+            hint: "retry shortly",
+        })
+    }
+    if !doc.ok {
+        return auth_err_report("auth key list", reg, 1u8, CliErrorDetail {
+            code: "invalid_key_list_response",
+            message: "registry /v1/auth/keys response was missing `ok: true`",
+            hint: "retry shortly",
+        })
+    }
+    let cnt = doc.keys.len()
+    AuthReport {
+        schema_version: 1u64,
+        ok: true,
+        exit_code: 0u8,
+        error: Option.None,
+        action: "auth key list",
+        registry: reg,
+        scope: doc.scope,
+        ssh_key_count: cnt,
+        keys: doc.keys,
+        message: "${cnt} active SSH Ed25519 key(s)",
+    }
+}
+
+priv fn run_auth_key_add(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth key add", reg)
+    if cred_err is Option.Some(rep) { return rep }
+    let Option.Some(cred) = cred_opt else {
+        return auth_err_report("auth key add", reg, 1u8, CliErrorDetail {
+            code: "not_logged_in",
+            message: "no stored CLI session found for ${reg}",
+            hint: "run `bloodpool auth login` first",
+        })
+    }
+    let pub_path = args.positionals[0u64].clone()
+    let is_reg = try { is_regular_package_marker(pub_path)? } catch { std.sys.IoError { .. } => false }
+    if !is_reg {
+        return auth_err_report("auth key add", reg, 1u8, CliErrorDetail {
+            code: "invalid_pubkey_file",
+            message: "'${pub_path}' does not exist or is not a regular file",
+            hint: "pass a regular OpenSSH `.pub` file such as `~/.ssh/id_ed25519.pub`",
+        })
+    }
+    let Option.Some(raw_pub) = read_text_opt(pub_path) else {
+        return auth_err_report("auth key add", reg, 1u8, CliErrorDetail {
+            code: "unreadable_pubkey_file",
+            message: "failed to read UTF-8 public key from '${pub_path}'",
+            hint: "verify file permissions and encoding",
+        })
+    }
+    let Option.Some(canon_pub) = normalize_ssh_ed25519_pubkey_cli(raw_pub) else {
+        return auth_err_report("auth key add", reg, 2u8, CliErrorDetail {
+            code: "invalid_ssh_key",
+            message: "'${pub_path}' is not a valid RFC 8709 OpenSSH `ssh-ed25519 <base64>` public key",
+            hint: "generate an Ed25519 key with `ssh-keygen -t ed25519` and pass the `.pub` file (never pass your private key!)",
+        })
+    }
+    if args.principal.len() > 0u64 && !is_valid_sshsig_principal_cli(args.principal) {
+        return auth_err_report("auth key add", reg, 2u8, CliErrorDetail {
+            code: "invalid_principal",
+            message: "invalid `--principal` '${args.principal}'",
+            hint: "use `<scope>@bloodpool.dev` (letters, digits, `@`, `.`, `-`, `_`)",
+        })
+    }
+    let body = std.json.encode(CliAddKeyReq { public_key: canon_pub, principal: args.principal.clone() })
+    let resp = try { RegistryHttp.post_json("${reg}/v1/auth/keys", body, Option.Some(cred.token), 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth key add", reg, 1u8, CliErrorDetail {
+                code: "registry_unreachable",
+                message: "failed to enroll SSH key (${kind}): ${path}",
+                hint: "check network connectivity and retry",
+            })
+        }
+    }
+    if resp.status != 201u16 && resp.status != 200u16 {
+        return auth_err_report("auth key add", reg, 1u8, parse_server_api_error(resp, "key_add_failed"))
+    }
+    let decoded: Option<CliAddKeyResp> = try {
+        Option.Some(std.json.decode<CliAddKeyResp>(resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return auth_err_report("auth key add", reg, 1u8, CliErrorDetail {
+            code: "invalid_key_add_json",
+            message: "registry returned malformed JSON from POST /v1/auth/keys",
+            hint: "verify enrollment via `bloodpool auth key list`",
+        })
+    }
+    if !doc.ok || doc.key.id <= 0i64 || doc.scope.len() == 0u64 {
+        return auth_err_report("auth key add", reg, 1u8, CliErrorDetail {
+            code: "invalid_key_add_response",
+            message: "registry POST /v1/auth/keys response did not confirm key enrollment",
+            hint: "verify enrollment via `bloodpool auth key list`",
+        })
+    }
+    AuthReport {
+        schema_version: 1u64,
+        ok: true,
+        exit_code: 0u8,
+        error: Option.None,
+        action: "auth key add",
+        registry: reg,
+        scope: doc.scope.clone(),
+        ssh_key_count: 1u64,
+        keys: [doc.key.clone()],
+        message: "enrolled SSH Ed25519 signing key id=${doc.key.id} (${doc.key.principal}) for scope '${doc.scope}'",
+    }
+}
+
+priv fn parse_pos_i64_auth(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0u64 || t.len() > 18u64 { return Option.None }
+    let acc: i64 = 0i64
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+        acc = acc * 10i64 + (b - '0').to_i64()
+    }
+    if acc <= 0i64 { Option.None } else { Option.Some(acc) }
+}
+
+priv fn run_auth_key_revoke(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth key revoke", reg)
+    if cred_err is Option.Some(rep) { return rep }
+    let Option.Some(cred) = cred_opt else {
+        return auth_err_report("auth key revoke", reg, 1u8, CliErrorDetail {
+            code: "not_logged_in",
+            message: "no stored CLI session found for ${reg}",
+            hint: "run `bloodpool auth login` first",
+        })
+    }
+    let Option.Some(key_id) = parse_pos_i64_auth(args.positionals[0u64]) else {
+        return auth_err_report("auth key revoke", reg, 2u8, CliErrorDetail {
+            code: "invalid_key_id",
+            message: "invalid key ID '${args.positionals[0u64]}' (expected positive integer)",
+            hint: "run `bloodpool auth key list` to view key IDs",
+        })
+    }
+    let body = std.json.encode(CliRevokeKeyReq { key_id })
+    let resp = try { RegistryHttp.post_json("${reg}/v1/auth/keys/revoke", body, Option.Some(cred.token), 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth key revoke", reg, 1u8, CliErrorDetail {
+                code: "registry_unreachable",
+                message: "failed to revoke SSH key (${kind}): ${path}",
+                hint: "check network connectivity and retry",
+            })
+        }
+    }
+    if resp.status != 200u16 {
+        return auth_err_report("auth key revoke", reg, 1u8, parse_server_api_error(resp, "key_revoke_failed"))
+    }
+    let decoded: Option<CliRevokeKeyResp> = try {
+        Option.Some(std.json.decode<CliRevokeKeyResp>(resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return auth_err_report("auth key revoke", reg, 1u8, CliErrorDetail {
+            code: "invalid_key_revoke_response",
+            message: "registry returned malformed JSON from POST /v1/auth/keys/revoke (revocation unconfirmed)",
+            hint: "verify key status immediately with `bloodpool auth key list`",
+        })
+    }
+    if !doc.ok || doc.key_id != key_id || doc.revoked_at_epoch <= 0i64 {
+        return auth_err_report("auth key revoke", reg, 1u8, CliErrorDetail {
+            code: "invalid_key_revoke_response",
+            message: "registry response did not confirm revocation of key id=${key_id}",
+            hint: "verify key status immediately with `bloodpool auth key list`",
+        })
+    }
+    AuthReport {
+        schema_version: 1u64,
+        ok: true,
+        exit_code: 0u8,
+        error: Option.None,
+        action: "auth key revoke",
+        registry: reg,
+        scope: cred.scope,
+        revoked_key_id: Option.Some(doc.key_id),
+        message: "irreversibly revoked SSH Ed25519 key id=${doc.key_id}",
+    }
+}
+
+priv fn run_auth_vcs_list(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth vcs list", reg)
+    if cred_err is Option.Some(er) { return er }
+    let Option.Some(cred) = cred_opt else {
+        return auth_err_report("auth vcs list", reg, 1u8, CliErrorDetail {
+            code: "not_logged_in", message: "not authenticated with ${reg}", hint: "run `bloodpool auth login` first",
+        })
+    }
+    let resp = try { RegistryHttp.get_json("${reg}/v1/auth/vcs", Option.Some(cred.token), 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth vcs list", reg, 1u8, CliErrorDetail {
+                code: "network_error", message: "GET /v1/auth/vcs failed (${kind}): ${path}", hint: "check network connectivity",
+            })
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return auth_err_report("auth vcs list", reg, 1u8, parse_server_api_error(resp, "vcs_list_failed"))
+    }
+    let decoded: Option<CliVcsListResp> = try { Option.Some(std.json.decode<CliVcsListResp>(resp.body)?) } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return auth_err_report("auth vcs list", reg, 1u8, CliErrorDetail {
+            code: "invalid_vcs_list_response", message: "registry returned malformed JSON from /v1/auth/vcs", hint: "verify `--registry ${reg}`",
+        })
+    }
+    if !doc.ok {
+        return auth_err_report("auth vcs list", reg, 1u8, CliErrorDetail {
+            code: "invalid_vcs_list_response", message: "registry /v1/auth/vcs response was missing `ok: true`", hint: "verify `--registry ${reg}`",
+        })
+    }
+    let count = doc.accounts.len()
+    AuthReport {
+        schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None,
+        action: "auth vcs list", registry: reg, scope: doc.scope,
+        vcs_accounts: doc.accounts,
+        message: "${count} linked VCS account(s)",
+    }
+}
+
+priv fn run_auth_vcs_visibility(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth vcs visibility", reg)
+    if cred_err is Option.Some(er) { return er }
+    let Option.Some(cred) = cred_opt else {
+        return auth_err_report("auth vcs visibility", reg, 1u8, CliErrorDetail {
+            code: "not_logged_in", message: "not authenticated with ${reg}", hint: "run `bloodpool auth login` first",
+        })
+    }
+    let acct_id: i64 = match parse_pos_i64_cli(args.positionals[0u64]) {
+        Option.Some(n) => n
+        Option.None => return auth_err_report("auth vcs visibility", reg, 2u8, CliErrorDetail {
+            code: "invalid_account_id", message: "account ID '${args.positionals[0u64]}' must be a positive 64-bit integer",
+            hint: "run `bloodpool auth vcs list` to view linked account IDs",
+        })
+    }
+    let is_public = args.positionals[1u64] == "public"
+    let body = std.json.encode(CliSetVcsVisReq { account_id: acct_id, is_public })
+    let resp = try { RegistryHttp.post_json("${reg}/v1/auth/vcs/visibility", body, Option.Some(cred.token), 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth vcs visibility", reg, 1u8, CliErrorDetail {
+                code: "network_error", message: "POST /v1/auth/vcs/visibility failed (${kind}): ${path}", hint: "check network connectivity",
+            })
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return auth_err_report("auth vcs visibility", reg, 1u8, parse_server_api_error(resp, "vcs_visibility_failed"))
+    }
+    let decoded: Option<CliSetVcsVisResp> = try { Option.Some(std.json.decode<CliSetVcsVisResp>(resp.body)?) } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return auth_err_report("auth vcs visibility", reg, 1u8, CliErrorDetail {
+            code: "invalid_vcs_visibility_response", message: "registry returned malformed JSON from POST /v1/auth/vcs/visibility", hint: "run `bloodpool auth vcs list` to check state",
+        })
+    }
+    let Option.Some(got_pub) = doc.account.is_public else {
+        return auth_err_report("auth vcs visibility", reg, 1u8, CliErrorDetail {
+            code: "invalid_vcs_visibility_response", message: "registry response omitted `account.is_public` for account id=${acct_id}", hint: "run `bloodpool auth vcs list` to verify state",
+        })
+    }
+    if !doc.ok || doc.account.id != acct_id || got_pub != is_public {
+        return auth_err_report("auth vcs visibility", reg, 1u8, CliErrorDetail {
+            code: "invalid_vcs_visibility_response", message: "registry response did not confirm requested visibility for account id=${acct_id}", hint: "run `bloodpool auth vcs list` to verify state",
+        })
+    }
+    let mode_lbl = if got_pub { "public" } else { "private" }
+    let confirmed_acct = AuthVcsAccountCli {
+        id: doc.account.id,
+        instance_origin: doc.account.instance_origin,
+        subject_kind: doc.account.subject_kind,
+        subject_id: doc.account.subject_id,
+        login: doc.account.login,
+        is_public: got_pub,
+        verified_at_epoch: doc.account.verified_at_epoch,
+    }
+    AuthReport {
+        schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None,
+        action: "auth vcs visibility", registry: reg, scope: cred.scope,
+        vcs_accounts: [confirmed_acct],
+        message: "set VCS account #${acct_id} visibility to ${mode_lbl}",
+    }
+}
+
+priv fn run_auth_vcs_unlink(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth vcs unlink", reg)
+    if cred_err is Option.Some(er) { return er }
+    let Option.Some(cred) = cred_opt else {
+        return auth_err_report("auth vcs unlink", reg, 1u8, CliErrorDetail {
+            code: "not_logged_in", message: "not authenticated with ${reg}", hint: "run `bloodpool auth login` first",
+        })
+    }
+    let acct_id: i64 = match parse_pos_i64_cli(args.positionals[0u64]) {
+        Option.Some(n) => n
+        Option.None => return auth_err_report("auth vcs unlink", reg, 2u8, CliErrorDetail {
+            code: "invalid_account_id", message: "account ID '${args.positionals[0u64]}' must be a positive 64-bit integer",
+            hint: "run `bloodpool auth vcs list` to view linked account IDs",
+        })
+    }
+    let body = std.json.encode(CliRevokeVcsReq { account_id: acct_id })
+    let resp = try { RegistryHttp.post_json("${reg}/v1/auth/vcs/revoke", body, Option.Some(cred.token.clone()), 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth vcs unlink", reg, 1u8, CliErrorDetail {
+                code: "network_error", message: "POST /v1/auth/vcs/revoke failed (${kind}): ${path}", hint: "check network connectivity",
+            })
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return auth_err_report("auth vcs unlink", reg, 1u8, parse_server_api_error(resp, "vcs_unlink_failed"))
+    }
+    let decoded: Option<CliRevokeVcsResp> = try { Option.Some(std.json.decode<CliRevokeVcsResp>(resp.body)?) } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return auth_err_report("auth vcs unlink", reg, 1u8, CliErrorDetail {
+            code: "invalid_vcs_unlink_response", message: "registry returned malformed JSON from POST /v1/auth/vcs/revoke (revocation unconfirmed)",
+            hint: "verify VCS account status immediately with `bloodpool auth vcs list`",
+        })
+    }
+    let Option.Some(sess_revoked) = doc.sessions_revoked else {
+        return auth_err_report("auth vcs unlink", reg, 1u8, CliErrorDetail {
+            code: "invalid_vcs_unlink_response", message: "registry response omitted `sessions_revoked` for VCS account id=${acct_id}",
+            hint: "verify VCS account and session status immediately with `bloodpool auth status`",
+        })
+    }
+    if !doc.ok || doc.account_id != acct_id || doc.revoked_at_epoch <= 0i64 {
+        return auth_err_report("auth vcs unlink", reg, 1u8, CliErrorDetail {
+            code: "invalid_vcs_unlink_response", message: "registry response did not confirm revocation of VCS account id=${acct_id}",
+            hint: "verify VCS account status immediately with `bloodpool auth vcs list`",
+        })
+    }
+    if !sess_revoked {
+        // PR #40 returns `ok: true, sessions_revoked: false` for idempotent retries on an already-revoked
+        // account without invalidating the caller's newly authenticated session: return success & preserve cred!
+        return AuthReport {
+            schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None,
+            action: "auth vcs unlink", registry: reg, scope: cred.scope,
+            revoked_account_id: Option.Some(doc.account_id),
+            message: "VCS account #${doc.account_id} was already revoked (existing CLI session preserved)",
+        }
+    }
+    // Remove local credential ONLY inside flock if stored token still matches the revoked token!
+    let local_removed = try { remove_stored_credential(reg, Option.Some(cred.token))? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth vcs unlink", reg, 1u8, CliErrorDetail {
+                code: "credential_remove_failed",
+                message: "remote VCS account #${doc.account_id} was revoked, but failed to clear local credentials (${kind}): ${path}",
+                hint: "remove credentials manually from ~/.config/bloodpool/credentials.json",
+            })
+        }
+    }
+    let msg = if local_removed {
+        "irreversibly revoked VCS account #${doc.account_id} and cleared local CLI session"
+    } else {
+        "irreversibly revoked VCS account #${doc.account_id} (local credentials were already cleared or replaced by another login)"
+    }
+    AuthReport {
+        schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None,
+        action: "auth vcs unlink", registry: reg, scope: cred.scope,
+        revoked_account_id: Option.Some(doc.account_id),
+        message: msg,
+    }
+}
+
+priv fn run_auth_oidc_list(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth oidc list", reg)
+    if cred_err is Option.Some(er) { return er }
+    let Option.Some(cred) = cred_opt else {
+        return auth_err_report("auth oidc list", reg, 1u8, CliErrorDetail {
+            code: "not_logged_in", message: "not authenticated with ${reg}", hint: "run `bloodpool auth login` first",
+        })
+    }
+    let url = if args.package_filter.len() > 0u64 {
+        "${reg}/v1/auth/oidc?package=${url_encode_query_cli(args.package_filter)}"
+    } else {
+        "${reg}/v1/auth/oidc"
+    }
+    let resp = try { RegistryHttp.get_json(url, Option.Some(cred.token), 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth oidc list", reg, 1u8, CliErrorDetail {
+                code: "network_error", message: "GET /v1/auth/oidc failed (${kind}): ${path}", hint: "check network connectivity",
+            })
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return auth_err_report("auth oidc list", reg, 1u8, parse_server_api_error(resp, "oidc_list_failed"))
+    }
+    let decoded: Option<CliOidcListResp> = try { Option.Some(std.json.decode<CliOidcListResp>(resp.body)?) } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return auth_err_report("auth oidc list", reg, 1u8, CliErrorDetail {
+            code: "invalid_oidc_list_response", message: "registry returned malformed JSON from /v1/auth/oidc", hint: "verify `--registry ${reg}`",
+        })
+    }
+    if !doc.ok {
+        return auth_err_report("auth oidc list", reg, 1u8, CliErrorDetail {
+            code: "invalid_oidc_list_response", message: "registry /v1/auth/oidc response was missing `ok: true`", hint: "verify `--registry ${reg}`",
+        })
+    }
+    let count = doc.policies.len()
+    AuthReport {
+        schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None,
+        action: "auth oidc list", registry: reg, scope: doc.scope,
+        oidc_policy_count: count.to_i64(),
+        oidc_policies: doc.policies,
+        message: "${count} active OIDC policy(s)",
+    }
+}
+
+priv fn run_auth_oidc_add(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let pkg = args.positionals[0u64].trim()
+    let op = args.oidc_operation.trim()
+    let origin = args.oidc_vcs_origin.trim()
+    let owner_id = args.oidc_owner_id.trim()
+    let repo_id = args.oidc_repo_id.trim()
+    let wf = args.oidc_workflow.trim()
+    let ref_pfx = args.oidc_ref_prefix.trim()
+    if owner_id.len() == 0u64 || repo_id.len() == 0u64 || wf.len() == 0u64 {
+        return auth_err_report("auth oidc add", reg, 2u8, CliErrorDetail {
+            code: "missing_oidc_flags",
+            message: "`bloodpool auth oidc add` requires `--owner-id <id>`, `--repo-id <id>`, and `--workflow <path>`",
+            hint: "example: `bloodpool auth oidc add ${pkg} --owner-id 12345 --repo-id 67890 --workflow .github/workflows/publish.yml`",
+        })
+    }
+    if op != "publish" && op != "yank" {
+        return auth_err_report("auth oidc add", reg, 2u8, CliErrorDetail {
+            code: "invalid_operation", message: "invalid `--operation` '${op}': expected `publish` or `yank`", hint: "pass `--operation publish` or `--operation yank`",
+        })
+    }
+    if bloodpool.core.canonicalize_https_origin(origin) != Option.Some("https://github.com") {
+        return auth_err_report("auth oidc add", reg, 2u8, CliErrorDetail {
+            code: "unsupported_vcs_origin", message: "`--vcs-origin` currently only supports `https://github.com`", hint: "use `--vcs-origin https://github.com`",
+        })
+    }
+    if !is_positive_numeric_id_cli(owner_id) || !is_positive_numeric_id_cli(repo_id) {
+        return auth_err_report("auth oidc add", reg, 2u8, CliErrorDetail {
+            code: "invalid_numeric_id", message: "`--owner-id` and `--repo-id` must be positive base-10 numeric IDs", hint: "lookup your numeric IDs via `bloodpool auth vcs list` and `gh api`",
+        })
+    }
+    if !is_safe_github_workflow_path_cli(wf) {
+        return auth_err_report("auth oidc add", reg, 2u8, CliErrorDetail {
+            code: "invalid_workflow_path", message: "`--workflow` must be `.github/workflows/<file>.yml` or `.yaml`", hint: "example: `--workflow .github/workflows/publish.yml`",
+        })
+    }
+    if !is_safe_oidc_ref_prefix_cli(op, ref_pfx) {
+        return auth_err_report("auth oidc add", reg, 2u8, CliErrorDetail {
+            code: "invalid_ref_prefix", message: "invalid `--ref-prefix` '${ref_pfx}' for operation `${op}`", hint: "publish requires `refs/tags/`; yank requires `refs/...` without wildcards or invalid Git ref chars",
+        })
+    }
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth oidc add", reg)
+    if cred_err is Option.Some(er) { return er }
+    let Option.Some(cred) = cred_opt else {
+        return auth_err_report("auth oidc add", reg, 1u8, CliErrorDetail {
+            code: "not_logged_in", message: "not authenticated with ${reg}", hint: "run `bloodpool auth login` first",
+        })
+    }
+    let body = std.json.encode(CliAddOidcReq {
+        package: pkg.clone(),
+        operation: op.clone(),
+        vcs_instance_origin: "https://github.com",
+        immutable_owner_id: owner_id.clone(),
+        immutable_repo_id: repo_id.clone(),
+        workflow_path: wf.clone(),
+        ref_prefix: ref_pfx.clone(),
+    })
+    let resp = try { RegistryHttp.post_json("${reg}/v1/auth/oidc", body, Option.Some(cred.token), 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth oidc add", reg, 1u8, CliErrorDetail {
+                code: "network_error", message: "POST /v1/auth/oidc failed (${kind}): ${path}", hint: "check network connectivity",
+            })
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return auth_err_report("auth oidc add", reg, 1u8, parse_server_api_error(resp, "oidc_add_failed"))
+    }
+    let decoded: Option<CliAddOidcResp> = try { Option.Some(std.json.decode<CliAddOidcResp>(resp.body)?) } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return auth_err_report("auth oidc add", reg, 1u8, CliErrorDetail {
+            code: "invalid_oidc_add_response", message: "registry returned malformed JSON from POST /v1/auth/oidc", hint: "verify enrollment via `bloodpool auth oidc list`",
+        })
+    }
+    let pkg_matches = doc.policy.blood_name == pkg
+    let fields_match = doc.ok
+        && doc.policy.id > 0i64
+        && pkg_matches
+        && doc.policy.operation == op
+        && doc.policy.vcs_instance_origin == "https://github.com"
+        && doc.policy.immutable_owner_id == owner_id
+        && doc.policy.immutable_repo_id == repo_id
+        && doc.policy.workflow_path == wf
+        && doc.policy.ref_prefix == ref_pfx
+    if !fields_match {
+        return auth_err_report("auth oidc add", reg, 1u8, CliErrorDetail {
+            code: "invalid_oidc_add_response",
+            message: "registry POST /v1/auth/oidc response did not match requested policy parameters",
+            hint: "verify exact enrolled policy immediately with `bloodpool auth oidc list`",
+        })
+    }
+    let pid = doc.policy.id
+    let bname = doc.policy.blood_name.clone()
+    AuthReport {
+        schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None,
+        action: "auth oidc add", registry: reg, scope: doc.scope,
+        oidc_policy_count: 1i64,
+        oidc_policies: [doc.policy],
+        message: "enrolled OIDC policy #${pid} for ${bname} (${op})",
+    }
+}
+
+priv fn run_auth_oidc_revoke(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
+    let reg = args.global.registry.clone()
+    let (cred_opt, cred_err) = load_cred_or_auth_err("auth oidc revoke", reg)
+    if cred_err is Option.Some(er) { return er }
+    let Option.Some(cred) = cred_opt else {
+        return auth_err_report("auth oidc revoke", reg, 1u8, CliErrorDetail {
+            code: "not_logged_in", message: "not authenticated with ${reg}", hint: "run `bloodpool auth login` first",
+        })
+    }
+    let pol_id: i64 = match parse_pos_i64_cli(args.positionals[0u64]) {
+        Option.Some(n) => n
+        Option.None => return auth_err_report("auth oidc revoke", reg, 2u8, CliErrorDetail {
+            code: "invalid_policy_id", message: "policy ID '${args.positionals[0u64]}' must be a positive 64-bit integer",
+            hint: "run `bloodpool auth oidc list` to view active policy IDs",
+        })
+    }
+    let body = std.json.encode(CliRevokeOidcReq { policy_id: pol_id })
+    let resp = try { RegistryHttp.post_json("${reg}/v1/auth/oidc/revoke", body, Option.Some(cred.token), 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return auth_err_report("auth oidc revoke", reg, 1u8, CliErrorDetail {
+                code: "network_error", message: "POST /v1/auth/oidc/revoke failed (${kind}): ${path}", hint: "check network connectivity",
+            })
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return auth_err_report("auth oidc revoke", reg, 1u8, parse_server_api_error(resp, "oidc_revoke_failed"))
+    }
+    let decoded: Option<CliRevokeOidcResp> = try { Option.Some(std.json.decode<CliRevokeOidcResp>(resp.body)?) } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return auth_err_report("auth oidc revoke", reg, 1u8, CliErrorDetail {
+            code: "invalid_oidc_revoke_response", message: "registry returned malformed JSON from POST /v1/auth/oidc/revoke (revocation unconfirmed)",
+            hint: "verify policy status immediately with `bloodpool auth oidc list`",
+        })
+    }
+    if !doc.ok || doc.policy_id != pol_id || doc.revoked_at_epoch <= 0i64 {
+        return auth_err_report("auth oidc revoke", reg, 1u8, CliErrorDetail {
+            code: "invalid_oidc_revoke_response", message: "registry response did not confirm revocation of OIDC policy id=${pol_id}",
+            hint: "verify policy status immediately with `bloodpool auth oidc list`",
+        })
+    }
+    AuthReport {
+        schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None,
+        action: "auth oidc revoke", registry: reg, scope: cred.scope,
+        revoked_policy_id: Option.Some(doc.policy_id),
+        message: "irreversibly revoked OIDC policy #${doc.policy_id}",
+    }
+}
+
+/// Dispatches all `bloodpool auth ...` subcommands.
+pub fn run_auth(args: AuthCliArgs) -> AuthReport needs {
+    RegistryHttp, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio
+} {
+    let reg = args.global.registry.clone()
+    if args.subcommand_path.len() == 2u64 {
+        let sub = args.subcommand_path[1u64]
+        if sub == "login" { return run_auth_login(args) }
+        if sub == "status" { return run_auth_status(args) }
+        if sub == "logout" { return run_auth_logout(args) }
+    }
+    if args.subcommand_path.len() == 3u64 {
+        let grp = args.subcommand_path[1u64]
+        let act = args.subcommand_path[2u64]
+        if grp == "key" {
+            if act == "list" { return run_auth_key_list(args) }
+            if act == "add" { return run_auth_key_add(args) }
+            if act == "revoke" { return run_auth_key_revoke(args) }
+        } else if grp == "vcs" {
+            if act == "list" { return run_auth_vcs_list(args) }
+            if act == "visibility" { return run_auth_vcs_visibility(args) }
+            if act == "unlink" { return run_auth_vcs_unlink(args) }
+            if act == "link" {
+                return auth_err_report("auth vcs link", reg, 1u8, CliErrorDetail {
+                    code: "provider_oauth_not_configured",
+                    message: "secondary VCS provider OAuth linking is not yet enabled on ${reg}",
+                    hint: "GitHub is linked automatically via `bloodpool auth login`; manage visibility with `bloodpool auth vcs list|visibility|unlink`",
+                })
+            }
+        } else if grp == "oidc" {
+            if act == "list" { return run_auth_oidc_list(args) }
+            if act == "add" { return run_auth_oidc_add(args) }
+            if act == "revoke" { return run_auth_oidc_revoke(args) }
+        }
+    }
+    let sub_str = std.text.join(args.subcommand_path, " ")
+    auth_err_report(sub_str, reg, 2u8, CliErrorDetail {
+        code: "unknown_auth_subcommand",
+        message: "unknown auth subcommand `bloodpool ${sub_str}`",
+        hint: "run `bloodpool auth --help` for available subcommands",
+    })
+}

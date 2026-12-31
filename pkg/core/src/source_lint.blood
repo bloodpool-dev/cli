@@ -1,0 +1,419 @@
+namespace bloodpool.core
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SecurityProfile {
+    pub zero_cap: bool
+    pub zero_unsafe: bool
+    pub zero_ffi: bool
+    pub declared_caps: Vec<str>
+}
+
+@derive(Copy, std.Eq)
+priv enum StrKind {
+    Single
+    Triple
+}
+
+@derive(Copy)
+priv struct InterpFrame {
+    pub enclosing: StrKind
+    pub brace_depth: u64
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_preceded_by_escaped_ident(source: str, i: u64) -> bool {
+    i >= 2u64
+        && source.byte(i - 1u64) == '#'
+        && source.byte(i - 2u64) == 'r'
+        && (i == 2u64 || !is_word_byte(source.byte(i - 3u64)))
+}
+
+/// Scans a raw string (`r"..."`, `r#"..."#`) starting at the `r` byte.
+/// Returns `Some(next_index)` if matched, appending spaces (preserving newlines) into `out`.
+priv fn try_skip_raw_string(source: str, r_pos: u64, mut out: Vec<u8>) -> Option<u64> {
+    let n = source.len()
+    let hashes: u64 = 0u64
+    let j = r_pos + 1u64
+    while j < n && source.byte(j) == '#' {
+        hashes += 1u64
+        j += 1u64
+    }
+    if j >= n || source.byte(j) != '"' {
+        return Option.None
+    }
+    let i = r_pos
+    while i <= j {
+        out.push(' ')
+        i += 1u64
+    }
+    while i < n {
+        let ch = source.byte(i)
+        if ch == '"' {
+            let matched: u64 = 0u64
+            while matched < hashes && (i + 1u64 + matched) < n && source.byte(i + 1u64 + matched) == '#' {
+                matched += 1u64
+            }
+            if matched == hashes {
+                out.push(' ')
+                i += 1u64
+                for _ in 0u64..hashes {
+                    out.push(' ')
+                    i += 1u64
+                }
+                return Option.Some(i)
+            }
+        }
+        if ch == '\n' { out.push('\n') } else { out.push(' ') }
+        i += 1u64
+    }
+    Option.Some(i)
+}
+
+/// Scans a non-interpolating byte string (`b"..."` or `b"""..."""`) starting at the opening `"`.
+priv fn skip_non_interp_string(source: str, quote_pos: u64, is_triple: bool, mut out: Vec<u8>) -> u64 {
+    let n = source.len()
+    let i = quote_pos
+    if is_triple {
+        out.push(' ')
+        out.push(' ')
+        out.push(' ')
+        i += 3u64
+        while i < n {
+            if source.byte(i) == '\\' && i + 1u64 < n {
+                out.push(' ')
+                out.push(' ')
+                i += 2u64
+                continue
+            }
+            if source.byte(i) == '"' && i + 2u64 < n && source.byte(i + 1u64) == '"' && source.byte(i + 2u64) == '"' {
+                out.push(' ')
+                out.push(' ')
+                out.push(' ')
+                i += 3u64
+                return i
+            }
+            if source.byte(i) == '\n' { out.push('\n') } else { out.push(' ') }
+            i += 1u64
+        }
+        return i
+    }
+    out.push(' ')
+    i += 1u64
+    while i < n {
+        let ch = source.byte(i)
+        if ch == '\\' && i + 1u64 < n {
+            out.push(' ')
+            out.push(' ')
+            i += 2u64
+            continue
+        }
+        out.push(if ch == '\n' { '\n' } else { ' ' })
+        i += 1u64
+        if ch == '"' { return i }
+    }
+    i
+}
+
+/// Replaces comments (`//...`, nested `/*...*/`) and literal string/byte-string text with spaces
+/// while faithfully preserving executable `${...}` string interpolation expressions at arbitrary
+/// nesting depth using an explicit heap stack (no recursion limit, no silent truncation).
+pub fn strip_comments_and_strings(source: str) -> str {
+    let n = source.len()
+    let out: Vec<u8> = []
+    let stack: Vec<InterpFrame> = []
+    let in_str: Option<StrKind> = Option.None
+    let i: u64 = 0u64
+
+    while i < n {
+        // Mode A: Currently inside an interpolated string literal (`"..."` or `"""..."""`)
+        if in_str is Option.Some(kind) {
+            let ch = source.byte(i)
+            // Backslash escape (\$, \", \\, etc.)
+            if ch == '\\' && i + 1u64 < n {
+                out.push(' ')
+                out.push(' ')
+                i += 2u64
+                continue
+            }
+            // Literal `$$` escape (NOT interpolation!)
+            if ch == '$' && i + 1u64 < n && source.byte(i + 1u64) == '$' {
+                out.push(' ')
+                out.push(' ')
+                i += 2u64
+                continue
+            }
+            // Executable `${...}` interpolation entry — push string frame and switch to Code mode
+            // Push TWO spaces to preserve exact 1:1 byte-offset alignment with `source`!
+            if ch == '$' && i + 1u64 < n && source.byte(i + 1u64) == '{' {
+                out.push(' ')
+                out.push(' ')
+                stack.push(InterpFrame { enclosing: kind, brace_depth: 0u64 })
+                in_str = Option.None
+                i += 2u64
+                continue
+            }
+            // Closing quote(s)
+            if kind == StrKind.Triple {
+                if ch == '"' && i + 2u64 < n && source.byte(i + 1u64) == '"' && source.byte(i + 2u64) == '"' {
+                    out.push(' ')
+                    out.push(' ')
+                    out.push(' ')
+                    i += 3u64
+                    in_str = Option.None
+                    continue
+                }
+            } else if ch == '"' {
+                out.push(' ')
+                i += 1u64
+                in_str = Option.None
+                continue
+            }
+            out.push(if ch == '\n' { '\n' } else { ' ' })
+            i += 1u64
+            continue
+        }
+
+        // Mode B: Code mode (top-level or inside an active `${...}` interpolation frame)
+        let b = source.byte(i)
+
+        // Track nested braces inside an active `${...}` frame
+        if stack.len() > 0u64 {
+            let top_idx = stack.len() - 1u64
+            if b == '{' {
+                let top = stack[top_idx]
+                stack[top_idx] = InterpFrame { enclosing: top.enclosing, brace_depth: top.brace_depth + 1u64 }
+                out.push('{')
+                i += 1u64
+                continue
+            }
+            if b == '}' {
+                let top = stack[top_idx]
+                if top.brace_depth == 0u64 {
+                    let _ = stack.pop() ?? top
+                    out.push(' ')
+                    in_str = Option.Some(top.enclosing)
+                    i += 1u64
+                    continue
+                }
+                stack[top_idx] = InterpFrame { enclosing: top.enclosing, brace_depth: top.brace_depth - 1u64 }
+                out.push('}')
+                i += 1u64
+                continue
+            }
+        }
+
+        // Line comment //
+        if b == '/' && i + 1u64 < n && source.byte(i + 1u64) == '/' {
+            while i < n && source.byte(i) != '\n' {
+                out.push(' ')
+                i += 1u64
+            }
+            continue
+        }
+
+        // Block comment /* ... */ (supports nesting)
+        if b == '/' && i + 1u64 < n && source.byte(i + 1u64) == '*' {
+            let depth: u64 = 1u64
+            out.push(' ')
+            out.push(' ')
+            i += 2u64
+            while i < n && depth > 0u64 {
+                if source.byte(i) == '/' && i + 1u64 < n && source.byte(i + 1u64) == '*' {
+                    depth += 1u64
+                    out.push(' ')
+                    out.push(' ')
+                    i += 2u64
+                } else if source.byte(i) == '*' && i + 1u64 < n && source.byte(i + 1u64) == '/' {
+                    depth -= 1u64
+                    out.push(' ')
+                    out.push(' ')
+                    i += 2u64
+                } else {
+                    if source.byte(i) == '\n' { out.push('\n') } else { out.push(' ') }
+                    i += 1u64
+                }
+            }
+            continue
+        }
+
+        // Byte string literals: only bare `b"..."` / `b"""..."""` (NOT `r#b"..."` and NOT `br"..."`,
+        // which are tagged interpolating strings in Blood!).
+        if b == 'b' && i + 1u64 < n && source.byte(i + 1u64) == '"' {
+            let prev_is_word = i > 0u64 && is_word_byte(source.byte(i - 1u64))
+            if !prev_is_word && !is_preceded_by_escaped_ident(source, i) {
+                out.push(' ')
+                let is_triple = i + 3u64 < n && source.byte(i + 2u64) == '"' && source.byte(i + 3u64) == '"'
+                i = skip_non_interp_string(source, i + 1u64, is_triple, mut out)
+                continue
+            }
+        }
+
+        // Raw string r"..." or r#"..."# (NEVER interpolates! Exclude escaped `r#r"..."` string tags!)
+        if b == 'r' && i + 1u64 < n && (source.byte(i + 1u64) == '#' || source.byte(i + 1u64) == '"') {
+            let prev_is_word = i > 0u64 && is_word_byte(source.byte(i - 1u64))
+            if !prev_is_word && !is_preceded_by_escaped_ident(source, i) {
+                if try_skip_raw_string(source, i, mut out) is Option.Some(next_i) {
+                    i = next_i
+                    continue
+                }
+            }
+        }
+
+        // Triple-quoted string """..."""
+        if b == '"' && i + 2u64 < n && source.byte(i + 1u64) == '"' && source.byte(i + 2u64) == '"' {
+            out.push(' ')
+            out.push(' ')
+            out.push(' ')
+            i += 3u64
+            in_str = Option.Some(StrKind.Triple)
+            continue
+        }
+
+        // Standard string "..."
+        if b == '"' {
+            out.push(' ')
+            i += 1u64
+            in_str = Option.Some(StrKind.Single)
+            continue
+        }
+
+        // Char literal 'x'
+        if b == '\'' {
+            out.push(' ')
+            i += 1u64
+            while i < n {
+                let ch = source.byte(i)
+                if ch == '\\' && i + 1u64 < n {
+                    out.push(' ')
+                    out.push(' ')
+                    i += 2u64
+                    continue
+                }
+                out.push(if ch == '\n' { '\n' } else { ' ' })
+                i += 1u64
+                if ch == '\'' { break }
+            }
+            continue
+        }
+
+        out.push(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn tokenize_words_and_punct(code: str) -> Vec<str> {
+    let toks: Vec<str> = []
+    let n = code.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = code.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1u64
+            continue
+        }
+        // Normalize escaped Blood identifiers (`r#sys` -> `sys`) so paths like `std.r#sys.Host` match.
+        if b == 'r' && i + 2u64 < n && code.byte(i + 1u64) == '#' && is_word_byte(code.byte(i + 2u64)) {
+            let start = i + 2u64
+            i = start
+            while i < n && is_word_byte(code.byte(i)) { i += 1u64 }
+            toks.push(code[start..i].clone())
+            continue
+        }
+        if is_word_byte(b) {
+            let start = i
+            while i < n && is_word_byte(code.byte(i)) { i += 1u64 }
+            toks.push(code[start..i].clone())
+            continue
+        }
+        toks.push(code[i..(i + 1u64)].clone())
+        i += 1u64
+    }
+    toks
+}
+
+/// Returns true if a `.blood` filename belongs to Blood's automatic test batch
+/// (`*_tests.blood`, `*_spec.blood`, `tests.blood`).
+pub fn is_test_source_filename(filename: str) -> bool {
+    filename == "tests.blood" || filename.ends_with("_tests.blood") || filename.ends_with("_spec.blood")
+}
+
+/// Detects `pub fn main(` inside library code (which leaks host requirements when fetched).
+pub fn detect_stray_main(source: str) -> bool {
+    let toks = tokenize_words_and_punct(strip_comments_and_strings(source))
+    if toks.len() < 4u64 { return false }
+    for i in 0u64..(toks.len() - 3u64) {
+        if toks[i] == "pub" && toks[i + 1u64] == "fn" && toks[i + 2u64] == "main" && toks[i + 3u64] == "(" {
+            return true
+        }
+    }
+    false
+}
+
+/// Detects exact `std.sys.Host` or `std.tasks.PoolTasks` inside `provide { ... }` blocks,
+/// rejecting prefixed paths like `mypkg.std.sys.Host`.
+pub fn detect_host_provide(source: str) -> bool {
+    let toks = tokenize_words_and_punct(strip_comments_and_strings(source))
+    let n = toks.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if toks[i] == "provide" && toks[i + 1u64] == "{" {
+            let j = i + 2u64
+            let depth: u64 = 1u64
+            while j < n && depth > 0u64 {
+                if toks[j] == "{" {
+                    depth += 1u64
+                } else if toks[j] == "}" {
+                    depth -= 1u64
+                } else if toks[j] == "std" && j + 4u64 < n && toks[j + 1u64] == "." && toks[j + 3u64] == "." {
+                    let preceded_by_dot = j > 0u64 && toks[j - 1u64] == "."
+                    if !preceded_by_dot {
+                        let is_host = toks[j + 2u64] == "sys" && toks[j + 4u64] == "Host"
+                        let is_pool = toks[j + 2u64] == "tasks" && toks[j + 4u64] == "PoolTasks"
+                        if is_host || is_pool {
+                            return true
+                        }
+                    }
+                }
+                j += 1u64
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Detects exact `std.Unsafe` references outside comments and literal string/byte-string text
+/// (including inside executable `${...}` string interpolations, while ignoring `mypkg.std.Unsafe`).
+pub fn detect_unsafe_usage(source: str) -> bool {
+    let toks = tokenize_words_and_punct(strip_comments_and_strings(source))
+    if toks.len() < 3u64 { return false }
+    for i in 0u64..(toks.len() - 2u64) {
+        if toks[i] == "std" && toks[i + 1u64] == "." && toks[i + 2u64] == "Unsafe" {
+            let preceded_by_dot = i > 0u64 && toks[i - 1u64] == "."
+            if !preceded_by_dot { return true }
+        }
+    }
+    false
+}
+
+pub fn compute_security_profile(pkg: PackageInfo, sources: [str]) -> SecurityProfile {
+    let any_unsafe = for s in sources {
+        if detect_unsafe_usage(s) { break true }
+    } else { false }
+    let any_ffi = pkg.has_ffi || (for d in pkg.deps {
+        if d.allow_ffi { break true }
+    } else { false })
+    let zero_cap = pkg.has_caps && pkg.caps.len() == 0u64
+    SecurityProfile {
+        zero_cap,
+        zero_unsafe: !any_unsafe,
+        zero_ffi: !any_ffi,
+        declared_caps: pkg.caps.clone(),
+    }
+}

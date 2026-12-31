@@ -1,0 +1,988 @@
+namespace bloodpool.cli
+
+test "Unix CLI hierarchy built on std/cli supports 3-way help, --json help, interleaved flags, --, typo hints, and completions" {
+    // 1. Universal 3-way help (`help ...`, `... help`, `-h`/`--help`) at EVERY command depth!
+    let help_cases: Vec<Vec<str>> = [
+        [],
+        ["-h"],
+        ["--help"],
+        ["help"],
+        ["add", "-h"],
+        ["add", "--help"],
+        ["add", "help"],
+        ["help", "add"],
+        ["publish", "help"],
+        ["help", "publish"],
+        ["publish", "check", "--help"],
+        ["publish", "check", "help"],
+        ["help", "publish", "check"],
+        ["publish", "status", "help"],
+        ["help", "publish", "status"],
+        ["name", "help"],
+        ["name", "check", "help"],
+        ["help", "name", "check"],
+        ["auth", "help"],
+        ["auth", "key", "help"],
+        ["auth", "key", "add", "--help"],
+        ["help", "auth", "key", "add"],
+        ["rename", "-h"],
+        ["yank", "help"],
+        ["search", "--help"],
+        ["info", "help"],
+    ]
+    for argv in help_cases {
+        assert parse_cli_args(argv.view_of()) is CliCommand.Help { json: false, .. }
+    }
+
+    // 1b. `--json` on EVERY help path MUST preserve `json: true`!
+    assert parse_cli_args(["--json"]) is CliCommand.Help { json: true, .. }
+    assert parse_cli_args(["help", "--json", "publish", "check"]) is CliCommand.Help { json: true, .. }
+    assert parse_cli_args(["add", "--help", "--json"]) is CliCommand.Help { json: true, .. }
+    assert parse_cli_args(["auth", "--json"]) is CliCommand.Help { json: true, .. }
+    assert parse_cli_args(["name", "--json"]) is CliCommand.Help { json: true, .. }
+
+    // 1c. Root `--version` before subcommand does NOT collide with `add --version <SEMVER>`!
+    assert parse_cli_args(["--version"]) == CliCommand.Version { json: false }
+    assert parse_cli_args(["-V", "--json"]) == CliCommand.Version { json: true }
+    assert parse_cli_args(["--version", "add", "csv"]) is CliCommand.UsageError { code: "unknown_flag", .. }
+
+    // 2. GNU/POSIX interleaved flag reordering, short bundling (-qv), `--flag=value`, and `--` terminator!
+    let cmd_interleaved = parse_cli_args([
+        "--json",
+        "-qv",
+        "publish",
+        "check",
+        "github:bluet/fletcher4.blood@v0.1.0",
+        "--name=bluet.fletcher4",
+        "--allow-legacy-name",
+        "--run-tests",
+    ])
+    match cmd_interleaved {
+        CliCommand.PublishCheck { args } => {
+            assert args.target == "github:bluet/fletcher4.blood@v0.1.0"
+            assert args.name == "bluet.fletcher4"
+            assert args.allow_legacy_name && args.run_tests
+            assert args.global.json && args.global.quiet && args.global.verbose
+            assert args.target_parsed is bloodpool.core.ParsedTarget.RemoteVcs { .. }
+        }
+        _ => assert false
+    }
+
+    // Default target for `publish check` is local `.`!
+    match parse_cli_args(["publish", "check"]) {
+        CliCommand.PublishCheck { args } => {
+            assert args.target == "."
+            assert args.target_parsed == bloodpool.core.ParsedTarget.LocalPath { path: "." }
+        }
+        _ => assert false
+    }
+
+    // Typo suggestion on subcommand (`publish chekc` -> `Did you mean check?`) with strict `--json` preserved!
+    match parse_cli_args(["publish", "chekc", "--json"]) {
+        CliCommand.UsageError { code, hint, json, .. } => {
+            assert code == "unknown_command" && hint.contains("check") && json
+        }
+        _ => assert false
+    }
+
+    // Strict `--registry` validation: preserves custom non-443 port, isolates custom origin, blocks IPs, redacts creds!
+    assert validate_registry_origin("https://bloodpool.dev") == Option.Some("https://bloodpool.dev")
+    assert validate_registry_origin("https://bloodpool.io:443") == Option.Some("https://bloodpool.io")
+    assert validate_registry_origin("https://reg.example.com:8443") == Option.Some("https://reg.example.com:8443")
+    assert validate_registry_origin("http://bloodpool.dev") is Option.None
+    assert validate_registry_origin("https://127.0.0.1") is Option.None
+    assert validate_registry_origin("https://169.254.169.254") is Option.None
+    assert validate_registry_origin("https://10.0.0.1") is Option.None
+    assert validate_registry_origin("https://192.168.1.5") is Option.None
+    assert validate_registry_origin("https://localhost") is Option.None
+    assert validate_registry_origin("https://0177.0.0.1") is Option.None
+    assert validate_registry_origin("https://0x7f.0.0.1") is Option.None
+    assert validate_registry_origin("https://127.1") is Option.None
+    assert validate_registry_origin("https://box.home.arpa") is Option.None
+    assert validate_registry_origin("https://user:secret@bloodpool.dev") is Option.None
+    assert validate_registry_origin("https://bloodpool.dev/extra") is Option.None
+
+    // Custom port registry URL recognized ONLY for matching `host:port` origin!
+    assert parse_cli_args([
+        "--registry", "https://reg.example.com:8443",
+        "info", "https://reg.example.com:8443/p/bluet.fletcher4",
+    ]) is CliCommand.Info { .. }
+    assert parse_cli_args([
+        "--registry", "https://reg.example.com:8443",
+        "info", "https://reg.example.com/p/bluet.fletcher4",
+    ]) is CliCommand.UsageError { code: "unsupported_target", .. }
+    assert parse_cli_args([
+        "--registry", "https://reg.example.com:8443",
+        "info", "https://bloodpool.dev/p/bluet.fletcher4",
+    ]) is CliCommand.UsageError { code: "unsupported_target", .. }
+
+    // Invalid `--registry` with credentials NEVER echoes password in error message (regardless of URI scheme/case!)
+    for bad_reg in [
+        "https://alice:topsecret@bloodpool.dev?tok=9",
+        "HTTPS://alice:topsecret@bloodpool.dev",
+        "ftp://alice:topsecret@bloodpool.dev/path",
+    ] {
+        match parse_cli_args(["search", "x", "--registry", bad_reg.clone(), "--json"]) {
+            CliCommand.UsageError { code, message, json, .. } => {
+                assert code == "invalid_registry_url" && json
+                assert !message.contains("topsecret") && !message.contains("tok=9")
+            }
+            _ => assert false
+        }
+    }
+
+    // Auth subcommand validation: arity, visibility enum, and OIDC package `parse_target`!
+    assert parse_cli_args(["auth"]) is CliCommand.Help { .. }
+    assert parse_cli_args(["auth", "key"]) is CliCommand.Help { .. }
+    assert parse_cli_args(["name"]) is CliCommand.Help { .. }
+    assert parse_cli_args(["auth", "key", "add", "--json"]) is CliCommand.UsageError { code: "invalid_arguments", json: true, .. }
+    assert parse_cli_args(["auth", "vcs", "visibility", "acct1"]) is CliCommand.UsageError { code: "invalid_arguments", .. }
+    assert parse_cli_args(["auth", "vcs", "visibility", "acct1", "bogus"]) is CliCommand.UsageError { code: "invalid_visibility", .. }
+    assert parse_cli_args(["auth", "vcs", "visibility", "acct1", "private"]) is CliCommand.Auth { .. }
+    assert parse_cli_args(["auth", "oidc", "add", "../../etc"]) is CliCommand.UsageError { code: "unsupported_target", .. }
+    assert parse_cli_args(["auth", "oidc", "add", "bluet.fletcher4"]) is CliCommand.Auth { .. }
+
+    // Official std/cli shell completions (bash, zsh, fish) for both `bloodpool` and `bp` alias!
+    match parse_cli_args(["completions", "bash"]) {
+        CliCommand.Completions { shell, bin_name, text, json } => {
+            assert shell == "bash" && bin_name == "bloodpool" && !json && text.contains("complete ") && text.contains("bloodpool")
+        }
+        _ => assert false
+    }
+    match parse_cli_args(["completions", "zsh", "--name", "bp", "--json"]) {
+        CliCommand.Completions { shell, bin_name, text, json } => {
+            assert shell == "zsh" && bin_name == "bp" && json && text.contains("#compdef bp")
+        }
+        _ => assert false
+    }
+    match parse_cli_args(["completions", "fish"]) {
+        CliCommand.Completions { shell, text, .. } => {
+            assert shell == "fish" && text.contains("complete -c ") && text.contains("bloodpool")
+        }
+        _ => assert false
+    }
+    assert parse_cli_args(["--completions", "zsh"]) is CliCommand.Completions { shell: "zsh", .. }
+    assert parse_cli_args(["completions", "powershell"]) is CliCommand.UsageError { code: "invalid_shell", .. }
+    assert parse_cli_args(["completions", "zsh", "--name", "evil"]) is CliCommand.UsageError { code: "invalid_name", .. }
+
+    // Edge cases: `"help"` as option value or after `--` must NEVER trigger Help!
+    match parse_cli_args(["yank", "bluet.fletcher4@0.1.0", "--reason", "help"]) {
+        CliCommand.Yank { args } => assert args.reason == "help"
+        _ => assert false
+    }
+    match parse_cli_args(["search", "--", "help"]) {
+        CliCommand.Search { args } => assert args.query == "help"
+        _ => assert false
+    }
+    assert parse_cli_args(["help", "bogus"]) is CliCommand.UsageError { code: "unknown_command", .. }
+    match parse_cli_args(["serch", "--json"]) {
+        CliCommand.UsageError { code, hint, json, .. } => {
+            assert code == "unknown_command" && hint.contains("search") && json
+        }
+        _ => assert false
+    }
+    match parse_cli_args(["auth", "logni", "--json"]) {
+        CliCommand.UsageError { code, hint, json, .. } => {
+            assert code == "unknown_command" && hint.contains("login") && json
+        }
+        _ => assert false
+    }
+    assert parse_cli_args(["search", "--limit", "10", "--limit", "20"]) is CliCommand.UsageError { code: "duplicate_flag", .. }
+    assert parse_cli_args(["search", "--zero-cap=true"]) is CliCommand.UsageError { code: "unexpected_flag_value", .. }
+}
+
+test "universal parse_target enforces unambiguous syntax, target-specific flags, comma caps, http:// guard, yank @ver, and rename -n" {
+    // Ambiguous bare targets MUST fail with UsageError (exit 2)!
+    assert parse_cli_args(["add", "mylib"]) is CliCommand.UsageError { .. }
+    assert parse_cli_args(["add", "pkg/core"]) is CliCommand.UsageError { .. }
+    assert parse_cli_args(["add", "bluet/fletcher4"]) is CliCommand.UsageError { .. }
+    assert parse_cli_args(["rename", "-n", "alice.mylib", "mylib"]) is CliCommand.UsageError { .. }
+    assert parse_cli_args(["publish", "check", "pkg/core"]) is CliCommand.UsageError { .. }
+
+    // Comma-separated AND repeatable `--caps` are parsed, syntactically validated (future-proof across Blood versions!), and deduplicated!
+    match parse_cli_args(["add", "http", "--caps", "Clock,Fs,Net", "--caps", "Fs"]) {
+        CliCommand.Add { args } => assert args.caps == ["Clock", "Fs", "Net"]
+        _ => assert false
+    }
+    assert parse_cli_args(["add", "csv", "--caps", "-bad"]) is CliCommand.UsageError { code: "invalid_cap", .. }
+    assert parse_cli_args(["add", "csv", "--caps", "123Bad"]) is CliCommand.UsageError { code: "invalid_cap", .. }
+    assert parse_cli_args(["add", "csv", "--caps", "Net,Bad!"]) is CliCommand.UsageError { code: "invalid_cap", .. }
+
+    // Target-specific incompatible flags fail fast with exit-2 UsageError (never silently ignored!)
+    assert parse_cli_args(["add", "csv", "--version", "1.0.0"]) is CliCommand.UsageError { code: "unsupported_flag_for_target", .. }
+    assert parse_cli_args(["add", "csv", "--name", "alice.csv"]) is CliCommand.UsageError { code: "unsupported_flag_for_target", .. }
+    assert parse_cli_args(["add", "csv", "--allow-recent"]) is CliCommand.UsageError { code: "unsupported_flag_for_target", .. }
+    assert parse_cli_args(["add", "./local_pkg", "--path", "sub"]) is CliCommand.UsageError { code: "unsupported_flag_for_target", .. }
+    assert parse_cli_args(["add", "./local_pkg", "--tag", "v1.0.0"]) is CliCommand.UsageError { code: "unsupported_flag_for_target", .. }
+    assert parse_cli_args(["add", "github:a/b@v1.0.0", "--tag", "v2.0.0"]) is CliCommand.UsageError { code: "conflicting_flags", .. }
+    assert parse_cli_args(["add", "github:a/b"]) is CliCommand.UsageError { code: "missing_ref", .. }
+    assert parse_cli_args(["publish", "check", "github:a/b"]) is CliCommand.UsageError { code: "missing_ref", .. }
+    assert parse_cli_args(["publish", "check", ".", "--tag", "v0.1.0"]) is CliCommand.UsageError { code: "unsupported_flag_for_target", .. }
+    assert parse_cli_args(["publish", "status", "bluet.fletcher4"]) is CliCommand.UsageError { code: "missing_version", .. }
+    assert parse_cli_args(["publish", "status", "bluet.fletcher4@0.1.0"]) is CliCommand.PublishStatus { .. }
+    assert parse_cli_args(["add", "bluet.fletcher4", "--allow-recent"]) is CliCommand.UsageError { code: "allow_recent_requires_version", .. }
+    assert parse_cli_args(["add", "bluet.fletcher4@0.1.0", "--allow-recent"]) is CliCommand.Add { .. }
+
+    // Insecure `http://` Git URL is FORBIDDEN unless `--allow-insecure-http` + 40/64-hex commit SHA + `--hash`!
+    let sha = "4e37d9278af11dd068f96a1a947bf427c2d18743"
+    let h64 = "blake3:f75bc453d74402aeb0c80942f8486f6f905e4916ad79dd9fe6f9d83c54574cc6"
+    assert parse_cli_args(["add", "http://git.example.com/a/b.git", "--rev", sha.clone(), "--hash", h64.clone()]) is CliCommand.UsageError { code: "insecure_http_forbidden", .. }
+    assert parse_cli_args(["add", "http://git.example.com/a/b.git", "--allow-insecure-http", "--tag", "v0.1.0", "--hash", h64.clone()]) is CliCommand.UsageError { code: "insecure_http_forbidden", .. }
+    assert parse_cli_args(["add", "http://git.example.com/a/b.git", "--allow-insecure-http", "--rev", sha.clone()]) is CliCommand.UsageError { code: "insecure_http_forbidden", .. }
+    assert parse_cli_args(["add", "http://git.example.com/a/b.git", "--allow-insecure-http", "--rev", sha.clone(), "--hash", h64.clone()]) is CliCommand.Add { .. }
+
+    // Invalid flags fail cleanly!
+    assert parse_cli_args(["add", "https://github.com/a/b.git", "--tag", "v0.1.0", "--rev", sha]) is CliCommand.UsageError { .. }
+    assert parse_cli_args(["add", "github:a/b@v1.0.0", "--version", "not-semver"]) is CliCommand.UsageError { .. }
+    assert parse_cli_args(["add", "github:a/b@v1.0.0", "--hash", "blake3:AAAA"]) is CliCommand.UsageError { .. }
+    assert parse_cli_args(["add", "github:a/b@v1.0.0", "--name", "Bad.Upper"]) is CliCommand.UsageError { code: "invalid_name", .. }
+    assert parse_cli_args(["add", "github:a/b@v1.0.0", "--allow-callback", "cb_fn"]) is CliCommand.UsageError { .. }
+    assert parse_cli_args(["add", "github:a/b@v1.0.0", "--path", "../escape"]) is CliCommand.UsageError { .. }
+    assert parse_cli_args(["add", "github:a/b@v1.0.0", "--path", "sub\ndir"]) is CliCommand.UsageError { code: "invalid_subpath", .. }
+    assert parse_cli_args(["publish", "check", "https://github.com/a/b.git", "--tag", "-bad"]) is CliCommand.UsageError { code: "invalid_tag", .. }
+
+    // `yank` MUST require mandatory exact `@<ver>`!
+    assert parse_cli_args(["yank", "bluet.fletcher4"]) is CliCommand.UsageError { code: "missing_version", .. }
+    match parse_cli_args(["yank", "bluet.fletcher4@0.1.0", "--reason", "critical bug"]) {
+        CliCommand.Yank { args } => assert args.blood_name == "bluet.fletcher4" && args.version == "0.1.0" && args.reason == "critical bug"
+        _ => assert false
+    }
+
+    // `rename -n <bad>` fails in parse stage (UsageError exit 2)!
+    assert parse_cli_args(["rename"]) is CliCommand.UsageError { code: "missing_name", .. }
+    assert parse_cli_args(["rename", "-n", "Not-Valid"]) is CliCommand.UsageError { code: "invalid_target_name", .. }
+    match parse_cli_args(["rename", "-n", "alice.discord", "--dry-run", "--json"]) {
+        CliCommand.Rename { args } => {
+            assert args.target == "." && args.new_name == "alice.discord" && args.dry_run && args.global.json
+        }
+        _ => assert false
+    }
+
+    // `name check` validates canonical names, official packages, legacy names & invalid `--github-handle`!
+    assert parse_cli_args(["name", "check", "bluet.fletcher4", "--github-handle", "123invalid"]) is CliCommand.UsageError { code: "invalid_github_handle", .. }
+    let nc_ok = run_name_check(NameCheckCliArgs { candidate: "bluet.fletcher4", github_handle: "BloodPool-Dev", global: GlobalCliOpts {} })
+    assert nc_ok.ok && nc_ok.exit_code == 0u8 && nc_ok.error is Option.None && nc_ok.normalized_github_scope == Option.Some("bloodpool_dev")
+    let nc_off = run_name_check(NameCheckCliArgs { candidate: "csv", github_handle: "", global: GlobalCliOpts {} })
+    assert !nc_off.ok && nc_off.exit_code == 1u8 && nc_off.error is Option.Some(_) && nc_off.is_official_blood_package
+    let nc_leg = run_name_check(NameCheckCliArgs { candidate: "discord", github_handle: "", global: GlobalCliOpts {} })
+    assert !nc_leg.ok && nc_leg.error is Option.Some(_) && nc_leg.hint.contains("bloodpool rename")
+}
+
+test "UTF-8-safe diagnostics, comma caps extraction, terminal sanitization, strict env allowlist, and exact zero-test detection" {
+    // 1. UTF-8 boundary-safe truncation on CJK text NEVER traps!
+    let cjk = "測試診斷訊息：中文字符跨越邊界測試測試測試"
+    let t1 = trim_snippet(cjk, 5u64)
+    let t2 = trim_snippet(cjk, 6u64)
+    let t3 = trim_snippet(cjk, 7u64)
+    assert t1.ends_with("...") && t2.ends_with("...") && t3.ends_with("...")
+
+    // 2. Pure byte-level exit-3 extraction handles CJK/UTF-8 paths + comma-separated `--caps Clock,Fs,Net` + braces in strings!
+    let utf8_diag = "錯誤：套件 ‘測試/é’ 需要權限\n  Grant { via: [\"mid\", \"leaf_a{1}\"], caps: [.Net, .Clock] }\n  Grant { via: [\"mid\", \"leaf_b\"], allow_ffi: true }\n  flags: --caps Clock,Fs,Net --allow-callback 'on_msg' and --allow-callback on_err\n"
+    let gs = extract_transitive_grants(utf8_diag)
+    assert gs.len() == 2u64
+    assert gs[0u64].contains("leaf_a{1}") && gs[1u64].contains("leaf_b")
+    let cbs = extract_callback_flags(utf8_diag)
+    assert cbs.len() == 2u64 && cbs[0u64] == "on_msg" && cbs[1u64] == "on_err"
+    let cap_flags = extract_cap_flags(utf8_diag)
+    assert cap_flags == ["Clock", "Fs", "Net"]
+
+    // 3. Terminal sanitization strips ESC / CR / LF so untrusted manifests cannot spoof human output!
+    let dirty = "ok\x1b[2K\r\n  [OK] spoofed"
+    let clean = sanitize_terminal_line(dirty)
+    assert !clean.contains("\x1b") && !clean.contains("\n") && !clean.contains("\r")
+
+    // 4. Strict subprocess env allowlist strips secrets while retaining safe Blood toolchain vars!
+    assert is_allowed_cli_env_key("PATH")
+    assert is_allowed_cli_env_key("BLOOD_STD_STORE")
+    assert is_allowed_cli_env_key("NO_COLOR")
+    assert !is_allowed_cli_env_key("GITHUB_TOKEN")
+    assert !is_allowed_cli_env_key("GH_TOKEN")
+    assert !is_allowed_cli_env_key("AWS_SECRET_ACCESS_KEY")
+    assert !is_allowed_cli_env_key("DATABASE_URL")
+    assert !is_allowed_cli_env_key("SSH_AUTH_SOCK")
+    assert !is_allowed_cli_env_key("BLOODPOOL_API_TOKEN")
+
+    // 5. `build_approval_argv` uses `--` + POSIX quoting, preserves `--json` and custom `--registry`, and intentionally omits `--dry-run`!
+    let (argv, cmd) = build_approval_argv(
+        AddArgs {
+            spec: "./dir with space/pkg'x",
+            target_parsed: bloodpool.core.ParsedTarget.LocalPath { path: "./dir with space/pkg'x" },
+            name: "", tag: "", rev: "", subpath: "", version_floor: "", expected_hash: "",
+            caps: [], allow_ffi: false, allow_callbacks: [], allow_recent: false, allow_insecure_http: false,
+            is_test: false, dry_run: true,
+            global: GlobalCliOpts { json: true, registry: "https://reg.example.com:8443" },
+        },
+        ApprovalDelta {
+            missing_caps: ["Scheduler"],
+            needs_ffi: true,
+            missing_callbacks: ["on_msg"],
+            needs_recent: true,
+        },
+    )
+    assert argv.len() >= 12u64
+    assert cmd.contains("--json") && cmd.contains("--registry https://reg.example.com:8443") && !cmd.contains("--dry-run")
+    assert cmd.contains("--caps Scheduler") && cmd.contains("--allow-ffi") && cmd.contains("--allow-callback on_msg") && cmd.contains("--allow-recent")
+    assert cmd.contains("-- './dir with space/pkg'\\''x'")
+
+    // 5b. `build_exit3_report` matches `(manifest, test_only, name)` strictly AND puts unrelated direct `Dep` into `required_manifest_edits` (NOT `required_grants`!)
+    let native_json = r#"{"ok":false,"code":"authority_required","exit_code":3,"required":[{"name":"http","manifest":"apps/app/package.blood","direct":true,"test_only":false,"caps":["Net"],"allow_ffi":false,"snippet":"Dep { name: \"http\", caps: [.Net] }"},{"name":"http","manifest":"apps/other/package.blood","direct":true,"test_only":false,"caps":["Process"],"allow_ffi":false,"snippet":"Dep { name: \"http\", caps: [.Process] }"},{"name":"tls","direct":false,"test_only":false,"via":["http","tls"],"caps":["Fs"],"allow_ffi":false,"snippet":"Grant { via: [\"http\", \"tls\"], caps: [.Fs] }"}]}"#
+    let e3_findings: Vec<bloodpool.core.Finding> = []
+    let e3_rep = build_exit3_report(
+        AddArgs {
+            spec: "http",
+            target_parsed: bloodpool.core.ParsedTarget.OfficialBloodPkg { name: "http" },
+            name: "", tag: "", rev: "", subpath: "", version_floor: "", expected_hash: "",
+            caps: [], allow_ffi: false, allow_callbacks: [], allow_recent: false, allow_insecure_http: false,
+            is_test: false, dry_run: false, global: GlobalCliOpts { json: true },
+        },
+        Exit3Ctx {
+            pkg_name: "http", pkg_version: "", floor: "",
+            lock_path: "/ws/package.lock", grants_target: "/ws/workspace.blood",
+            expected_manifest_rel: "apps/app/package.blood",
+            caps_unrestricted: false, requested_caps: [], base_requires_ffi: false, rolled_back: false,
+        },
+        std.sys.Output { status: std.sys.Exit.Code { code: 3u8 }, stdout: native_json, stderr: "" },
+        mut e3_findings,
+    )
+    assert e3_rep.missing_caps == ["Net"]
+    assert e3_rep.required_grants == ["Grant { via: [\"http\", \"tls\"], caps: [.Fs] }"]
+    assert e3_rep.required_manifest_edits.len() == 1u64 && e3_rep.required_manifest_edits[0u64].contains("apps/other/package.blood")
+
+    // 6. Exact-token zero-test receipt detection matches `refused=1` and REJECTS `refused=10`!
+    assert is_zero_tests_output(2u8, "", "query-v2 test scope=local\nrefused : no matching tests\nlisted=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=1\n")
+    assert !is_zero_tests_output(2u8, "", "refused : no matching tests\nlisted=5 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=10\n")
+    assert !is_zero_tests_output(1u8, "", "refused : no matching tests\nlisted=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=1\n")
+
+    // 7. Normalized repo URL comparison treats `.git` and bare HTTPS URL as same repository!
+    assert urls_same_repo("https://github.com/bluet/fletcher4.blood", "https://github.com/bluet/fletcher4.blood.git")
+    assert !urls_same_repo("https://github.com/alice/foo.git", "https://github.com/bob/foo.git")
+
+    // 8. Strict JSON error envelope formatting!
+    let err_js = format_cli_error_json(2u8, "unknown_flag", "bad flag", "try --help")
+    assert err_js.contains("\"schema_version\":1") && err_js.contains("\"ok\":false") && err_js.contains("\"exit_code\":2") && err_js.contains("\"unknown_flag\"")
+}
+
+test "Blood-aligned workspace lock discovery, concurrent-safe rollback, repo-root LICENSE, and compiler-accurate source scan" {
+    assert path_within_root_in(std.path.PathFlavor.Posix, "/pkg/src", "/pkg")
+    assert !path_within_root_in(std.path.PathFlavor.Posix, "/pkg2/src", "/pkg")
+    assert path_within_root_in(std.path.PathFlavor.Windows, "C:\\pkg\\src", "C:\\pkg")
+    assert !path_within_root_in(std.path.PathFlavor.Windows, "D:\\pkg\\src", "C:\\pkg")
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let root = make_scratch_dir_named("test-ws")?
+        defer remove_tree_best_effort(root)
+
+        let ws = "${root}/repo"
+        let member = "${ws}/packages/crypto/fletcher4"
+        let standalone = "${ws}/unlisted/solo"
+        let no_git_parent = "${root}/unpacked"
+        let no_git_pkg = "${no_git_parent}/sub/tar_pkg"
+
+        std.sys.Fs.make_dir_all("${ws}/.git")?
+        std.sys.Fs.make_dir_all("${member}/.git")?
+        std.sys.Fs.make_dir_all("${member}/src/target")?
+        std.sys.Fs.make_dir_all("${standalone}/src")?
+        std.sys.Fs.make_dir_all("${no_git_pkg}/src")?
+
+        std.sys.Fs.write("${ws}/workspace.blood", std.bytes.of_str("Workspace { members: [\"packages/crypto/fletcher4\"] }\n"))?
+        std.sys.Fs.write("${ws}/package.lock", std.bytes.of_str("// orig lock\n"))?
+        std.sys.Fs.write("${member}/package.blood", std.bytes.of_str("Package { name: \"bluet.fletcher4\" version: \"0.1.0\" src: \"src\" }\n"))?
+        std.sys.Fs.write("${member}/src/lib.blood", std.bytes.of_str("namespace bluet.fletcher4\npub fn f() -> u64 { 1u64 }\n"))?
+        // Hidden unsafe inside `src/target/` MUST be scanned (Blood compiler compiles `src/target/`)!
+        std.sys.Fs.write("${member}/src/target/evil.blood", std.bytes.of_str("namespace bluet.fletcher4.target\npub fn u() needs { std.Unsafe } { () }\n"))?
+
+        // 1a. Workspace member WITH its own `.git` submodule STILL resolves `<ws>/package.lock`!
+        let found_lock = find_effective_lock_path(member)
+        let want_lock = std.sys.Fs.resolve("${ws}/package.lock")?
+        assert found_lock == want_lock
+
+        // 1b. Standalone nested package NOT in `workspace.blood` `members` resolves its OWN lockfile!
+        let solo_lock = find_effective_lock_path(standalone)
+        let resolved_solo = std.sys.Fs.resolve(standalone)?
+        assert solo_lock == "${resolved_solo}/package.lock"
+
+        // 2. Concurrent-safe rollback restores mutated files AND refuses to clobber external concurrent edits!
+        let orig_m = std.sys.Fs.read("${member}/package.blood")?
+        let orig_l = std.sys.Fs.read(want_lock)?
+        let snaps: Vec<LockSnapshot> = [
+            LockSnapshot { path: want_lock.clone(), existed: true, bytes: orig_l },
+        ]
+        let expected_m = std.bytes.of_str("OUR_WRITE")
+        let expected_l = std.bytes.of_str("OUR_LOCK_WRITE")
+        std.sys.Fs.write("${member}/package.blood", expected_m)?
+        std.sys.Fs.write(want_lock, expected_l)?
+        let rb_findings: Vec<bloodpool.core.Finding> = []
+        let (ok1, did1) = restore_manifest_and_locks(
+            "${member}/package.blood", orig_m.view_of(), Option.Some(expected_m.clone()),
+            snaps.view_of(), Option.Some(expected_l.clone()), mut rb_findings,
+        )
+        assert ok1 && did1
+        assert std.sys.Fs.read_text("${member}/package.blood")?.contains("bluet.fletcher4")
+        assert std.sys.Fs.read_text(want_lock)? == "// orig lock\n"
+
+        // Simulate concurrent external edit AND external deletion -> rollback MUST detect conflict and NOT clobber/recreate!
+        std.sys.Fs.write("${member}/package.blood", std.bytes.of_str("EXTERNAL_USER_EDIT"))?
+        let conc_findings: Vec<bloodpool.core.Finding> = []
+        let (ok2, _) = restore_manifest_and_locks(
+            "${member}/package.blood", orig_m.view_of(), Option.Some(expected_m.clone()),
+            snaps.view_of(), Option.None, mut conc_findings,
+        )
+        assert !ok2
+        assert std.sys.Fs.read_text("${member}/package.blood")? == "EXTERNAL_USER_EDIT"
+        let has_conc = for f in conc_findings { if f.code == "rollback_concurrent_modification" { break true } } else { false }
+        assert has_conc
+
+        std.sys.Fs.remove("${member}/package.blood")?
+        let del_findings: Vec<bloodpool.core.Finding> = []
+        let (ok3, _) = restore_manifest_and_locks(
+            "${member}/package.blood", orig_m.view_of(), Option.Some(expected_m),
+            snaps.view_of(), Option.None, mut del_findings,
+        )
+        assert !ok3 && !std.sys.Fs.exists("${member}/package.blood")?
+        std.sys.Fs.write("${member}/package.blood", orig_m)?
+
+        // Verify local snapshot preserves `.gitignore` (so ignored secrets are never staged by `git add -A`)!
+        std.sys.Fs.write("${member}/.gitignore", std.bytes.of_str("ignored.secret\n"))?
+        let snap_dst = "${root}/snap_check"
+        copy_tree_for_snapshot(member, member, snap_dst, 0u64)?
+        assert std.sys.Fs.exists("${snap_dst}/.gitignore")?
+        assert !std.sys.Fs.exists("${snap_dst}/.git")?
+
+        // 3. LICENSE rules: empty 0-byte rejected, no `.git` never climbs into parent, nested `workspace.blood` continues up to `.git`!
+        std.sys.Fs.write("${no_git_parent}/LICENSE", std.bytes.of_str("PARENT UNRELATED LICENSE"))?
+        assert !has_license_up_to_repo_root(no_git_pkg, "")
+        std.sys.Fs.write("${ws}/LICENSE", std.bytes.of_str(""))?
+        assert !has_license_up_to_repo_root(member, "")
+        std.sys.Fs.write("${ws}/LICENSE", std.bytes.of_str("MIT License\n"))?
+        // Note: `member` has `.git`, so test nested `workspace.blood` inside `standalone` (no own `.git`, has nested workspace.blood)!
+        std.sys.Fs.write("${standalone}/workspace.blood", std.bytes.of_str("Workspace { members: [\".\"] }\n"))?
+        assert has_license_up_to_repo_root(standalone, "")
+
+        // 4. Static `run_check_publish`: scans `src/target/evil.blood` (`zero_unsafe == false`), emits EXACTLY 1 `unbounded_caps`,
+        //    and catches `--name` mismatch!
+        std.sys.Fs.write("${member}/LICENSE", std.bytes.of_str("MIT\n"))?
+        let cp = run_check_publish(CheckPublishArgs {
+            target: member.clone(),
+            target_parsed: bloodpool.core.ParsedTarget.LocalPath { path: member.clone() },
+            name: "bob.other", tag: "", subpath: "",
+            allow_legacy_name: false, skip_external: true, run_tests: false,
+            global: GlobalCliOpts {},
+        })?
+        assert !cp.ok && cp.exit_code == 1u8 && cp.error is Option.Some(_)
+        assert !cp.security.zero_unsafe
+        let unbounded_cnt: u64 = 0u64
+        let has_mismatch = false
+        for f in cp.findings {
+            if f.code == "unbounded_caps" { unbounded_cnt += 1u64 }
+            if f.code == "package_name_mismatch" { has_mismatch = true }
+        }
+        assert unbounded_cnt == 1u64 && has_mismatch
+    }
+}
+
+test "rename rejects invalid UTF-8 manifest, resolves workspace-relative diagnostics, includes src/bench, and rolls back on spawn IoError" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let dir = make_scratch_dir_named("test-rename")?
+        defer remove_tree_best_effort(dir)
+
+        let ws = "${dir}/ws"
+        let pkg = "${ws}/discord"
+        std.sys.Fs.make_dir_all("${pkg}/src/bench")?
+        std.sys.Fs.write("${ws}/workspace.blood", std.bytes.of_str("Workspace { members: [\"discord\"] }\n"))?
+
+        let bad_bytes: Vec<u8> = [0x50u8, 0x61u8, 0xffu8, 0xfeu8]
+        std.sys.Fs.write("${pkg}/package.blood", bad_bytes)?
+        let bad_rep = run_rename(RenameArgs {
+            target: pkg.clone(), from_name: "", new_name: "alice.discord", dry_run: true, global: GlobalCliOpts {},
+        })?
+        assert !bad_rep.ok && bad_rep.exit_code == 1u8 && bad_rep.error is Option.Some(_)
+        assert bad_rep.findings.len() > 0u64 && bad_rep.findings[0u64].code == "invalid_utf8_manifest"
+
+        std.sys.Fs.make_dir_all("${pkg}/src/target")?
+        std.sys.Fs.make_dir_all("${pkg}/src/.archive")?
+        let good_manifest = "Package {\n    name: \"discord\"\n    version: \"0.1.0\"\n    src: \"src\"\n    caps: []\n}\n"
+        std.sys.Fs.write("${pkg}/package.blood", std.bytes.of_str(good_manifest))?
+        std.sys.Fs.write("${pkg}/src/lib.blood", std.bytes.of_str("namespace discord\npub fn hi() -> u64 { 1u64 }\n"))?
+        std.sys.Fs.write("${pkg}/src/bench/b.blood", std.bytes.of_str("namespace discord.bench\npub fn run() -> u64 { discord.hi() }\n"))?
+        std.sys.Fs.write("${pkg}/src/target/t.blood", std.bytes.of_str("namespace discord.target\npub fn t() -> u64 { 2u64 }\n"))?
+        std.sys.Fs.write("${pkg}/src/.archive/old.blood", [0xffu8, 0xfeu8])?
+
+        // Verify workspace-member diagnostic path resolution prefers `<ws>/discord/src/lib.blood`
+        // EVEN when a nested `<ws>/discord/discord/src/lib.blood` directory also exists!
+        std.sys.Fs.make_dir_all("${pkg}/discord/src")?
+        std.sys.Fs.write("${pkg}/discord/src/lib.blood", std.bytes.of_str("namespace decoy\n"))?
+        let resolved_pkg = std.sys.Fs.resolve(pkg)?
+        let resolved_ws = std.sys.Fs.resolve(ws)?
+        let diag_resolved = resolve_diag_file(resolved_pkg, Option.Some(resolved_ws), "discord/src/lib.blood")
+        assert diag_resolved == Option.Some("${resolved_pkg}/src/lib.blood")
+        std.sys.Fs.remove_tree("${pkg}/discord")?
+
+        let prev = run_rename(RenameArgs {
+            target: pkg.clone(), from_name: "", new_name: "alice.discord", dry_run: true, global: GlobalCliOpts {},
+        })?
+        assert prev.ok && !prev.applied && prev.error is Option.None
+        assert prev.edited_files.len() == 4u64
+        let want_bench = std.sys.Fs.resolve("${pkg}/src/bench/b.blood")?
+        let want_target = std.sys.Fs.resolve("${pkg}/src/target/t.blood")?
+        let has_bench = for ef in prev.edited_files { if ef.path == want_bench { break true } } else { false }
+        let has_src_target = for ef in prev.edited_files { if ef.path == want_target { break true } } else { false }
+        assert has_bench && has_src_target
+
+        // Apply (dry_run=false) with nonexistent BLOOD_BIN MUST catch IoError AND roll back package.blood & sources!
+        let patch = std.sys.EnvPatch.new().set("BLOOD_BIN", "/nonexistent-blood-bin-for-rollback-test")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let io_rep = run_rename(RenameArgs {
+                target: pkg.clone(), from_name: "", new_name: "alice.discord", dry_run: false, global: GlobalCliOpts {},
+            })?
+            assert !io_rep.ok && !io_rep.applied && io_rep.rolled_back && io_rep.error is Option.Some(_)
+            let restored_manifest = std.sys.Fs.read_text("${pkg}/package.blood")?
+            assert restored_manifest == good_manifest
+        }
+    }
+}
+
+priv const P1B_HASH_A: str = "blake3:f75bc453d74402aeb0c80942f8486f6f905e4916ad79dd9fe6f9d83c54574cc6"
+priv const P1B_HASH_B: str = "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+priv const P1B_SHA_A: str = "4e37d9278af11dd068f96a1a947bf427c2d18743"
+priv const P1B_SHA_B: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+layer MockRegistryHttp: RegistryHttp {
+    fn get_json(url: str, bearer: Option<str>, _timeout_secs: u64) -> HttpResp fails { std.sys.IoError } {
+        if url.contains("/v1/search?") {
+            return HttpResp {
+                status: 200u16,
+                body: "{\"schema_version\":1,\"ok\":true,\"query\":\"fletcher\",\"zero_cap\":true,\"verified\":false,\"count\":1,\"has_more\":false,\"next_cursor\":null,\"packages\":[{\"kind\":\"registry_pkg\",\"blood_name\":\"bluet.fletcher4\",\"scope\":\"bluet\",\"pkg_slug\":\"fletcher4\",\"claim_status\":\"published\",\"recommended_version\":\"0.1.0\",\"latest_version\":\"0.1.0\",\"all_yanked\":false,\"selected_blood_version\":\"0.0.26\",\"verification_state\":\"multi_arch_passed\",\"verified_arches\":[\"linux-x86_64\"],\"failed_arches\":[],\"pending_arches\":[],\"error_arches\":[],\"test_state\":\"passed\",\"lint_warnings\":0,\"proved_count\":12,\"checked_count\":12,\"zero_cap\":true,\"zero_unsafe\":true,\"zero_ffi\":true,\"required_authority\":{\"caps_unrestricted\":false,\"caps\":[],\"allow_ffi\":false,\"dep_has_ffi\":false,\"allow_callbacks\":[],\"requires_human_approval\":false},\"requires_human\":false,\"install_command\":\"bloodpool add bluet.fletcher4\",\"approval_argv\":[],\"approval_command\":\"\",\"cooldown_until_epoch\":1000,\"cooldown_until_utc\":\"1970-01-01T00:16:40Z\",\"untrusted_description\":\"SIMD Fletcher4\",\"untrusted_license\":\"MIT\",\"url\":\"https://bloodpool.dev/p/bluet.fletcher4\",\"markdown_url\":\"https://bloodpool.dev/p/bluet.fletcher4/index.md\",\"index_url\":\"https://bloodpool.dev/v1/index/bluet.fletcher4/index.json\"}]}",
+            }
+        }
+        if url.ends_with("/v1/index/bluet.fletcher4/index.json") {
+            return HttpResp {
+                status: 200u16,
+                body: "{\"schema_version\":1,\"kind\":\"registry_pkg\",\"blood_name\":\"bluet.fletcher4\",\"scope\":\"bluet\",\"pkg_slug\":\"fletcher4\",\"purl\":\"pkg:bloodpool/bluet.fletcher4\",\"legacy_single_name\":false,\"claim_status\":\"published\",\"collision_count\":0,\"canonical_repo_url\":\"https://github.com/bluet/fletcher4.blood\",\"recommended_version\":\"0.1.0\",\"latest_version\":\"0.2.0\",\"all_yanked\":false,\"per_version_eligibility\":[],\"untrusted_license\":\"MIT\",\"releases\":[{\"version\":\"0.1.0\",\"blood_name\":\"bluet.fletcher4\",\"legacy_single_name\":false,\"tree_hash\":\"${P1B_HASH_A}\",\"commit_sha\":\"${P1B_SHA_A}\",\"source_kind\":\"git\",\"source_url\":\"https://github.com/bluet/fletcher4.blood\",\"source_ref\":\"refs/tags/v0.1.0\",\"source_subpath\":\"\",\"caps\":[],\"has_ffi\":false,\"has_callbacks\":false,\"zero_cap\":true,\"zero_unsafe\":true,\"zero_ffi\":true,\"publish_method\":\"sshsig\",\"published_at_epoch\":100,\"cooldown_until_epoch\":1000,\"cooldown_until_utc\":\"1970-01-01T00:16:40Z\",\"yanked\":false,\"selected_blood_version\":\"0.0.26\",\"verification_state\":\"multi_arch_passed\",\"verified_arches\":[\"linux-x86_64\"],\"failed_arches\":[],\"pending_arches\":[],\"error_arches\":[],\"test_state\":\"passed\",\"lint_warnings\":0,\"proved_count\":12,\"checked_count\":12,\"required_authority\":{\"caps_unrestricted\":false,\"caps\":[],\"allow_ffi\":false,\"dep_has_ffi\":false,\"allow_callbacks\":[],\"requires_human_approval\":false}},{\"version\":\"0.2.0\",\"blood_name\":\"bluet.fletcher4\",\"legacy_single_name\":false,\"tree_hash\":\"${P1B_HASH_B}\",\"commit_sha\":\"${P1B_SHA_B}\",\"source_kind\":\"git\",\"source_url\":\"https://github.com/bluet/fletcher4.blood\",\"source_ref\":\"refs/tags/v0.2.0\",\"source_subpath\":\"\",\"caps\":[],\"has_ffi\":false,\"has_callbacks\":false,\"zero_cap\":true,\"zero_unsafe\":true,\"zero_ffi\":true,\"publish_method\":\"sshsig\",\"published_at_epoch\":9000000000,\"cooldown_until_epoch\":9999999999,\"cooldown_until_utc\":\"2286-11-20T17:46:39Z\",\"yanked\":true,\"selected_blood_version\":\"0.0.26\",\"verification_state\":\"pending\",\"verified_arches\":[],\"failed_arches\":[],\"pending_arches\":[\"linux-x86_64\"],\"error_arches\":[],\"test_state\":\"unknown\",\"lint_warnings\":-1,\"proved_count\":0,\"checked_count\":0,\"required_authority\":{\"caps_unrestricted\":false,\"caps\":[],\"allow_ffi\":false,\"dep_has_ffi\":false,\"allow_callbacks\":[],\"requires_human_approval\":false}}]}",
+            }
+        }
+        if url.ends_with("/v1/packages/bluet.fletcher4/0.1.0/card.json") {
+            return HttpResp {
+                status: 200u16,
+                body: "{\"schema_version\":1,\"kind\":\"registry_pkg\",\"blood_name\":\"bluet.fletcher4\",\"scope\":\"bluet\",\"pkg_slug\":\"fletcher4\",\"purl\":\"pkg:bloodpool/bluet.fletcher4@0.1.0\",\"version\":\"0.1.0\",\"legacy_single_name\":false,\"claim_status\":\"published\",\"yanked\":false,\"collision_count\":0,\"tree_hash\":\"${P1B_HASH_A}\",\"commit_sha\":\"${P1B_SHA_A}\",\"published_at_epoch\":100,\"cooldown_until_epoch\":1000,\"cooldown_until_utc\":\"1970-01-01T00:16:40Z\",\"selected_blood_version\":\"0.0.26\",\"verification_state\":\"multi_arch_passed\",\"verified_arches\":[\"linux-x86_64\"],\"failed_arches\":[],\"pending_arches\":[],\"error_arches\":[],\"test_state\":\"passed\",\"lint_warnings\":0,\"proved_count\":12,\"checked_count\":12,\"install_command\":\"bloodpool add bluet.fletcher4@0.1.0\",\"pinned_install_command\":\"bloodpool add --hash ${P1B_HASH_A} -- bluet.fletcher4@0.1.0\",\"requires_human\":false,\"approval_argv\":[],\"approval_command\":\"\",\"required_authority\":{\"caps_unrestricted\":false,\"caps\":[],\"allow_ffi\":false,\"dep_has_ffi\":false,\"allow_callbacks\":[],\"requires_human_approval\":false},\"zero_cap\":true,\"zero_unsafe\":true,\"zero_ffi\":true,\"caps\":[],\"deps\":[{\"dep_name\":\"alice.freshdep\",\"version_req\":\"0.1.0\",\"caps\":[],\"allow_ffi\":false,\"allow_callbacks\":[],\"is_test_dep\":false}],\"untrusted_license\":\"MIT\",\"untrusted_description\":\"SIMD Fletcher4\",\"toolchain_compat\":[],\"public_api_sigs\":\"pub fn checksum(data: [u8]) -> u32\"}",
+            }
+        }
+        if url.ends_with("/v1/index/alice.freshdep/index.json") {
+            return HttpResp {
+                status: 200u16,
+                body: "{\"schema_version\":1,\"kind\":\"registry_pkg\",\"blood_name\":\"alice.freshdep\",\"scope\":\"alice\",\"pkg_slug\":\"freshdep\",\"purl\":\"pkg:bloodpool/alice.freshdep\",\"legacy_single_name\":false,\"claim_status\":\"published\",\"collision_count\":0,\"canonical_repo_url\":\"https://github.com/alice/freshdep\",\"recommended_version\":null,\"latest_version\":\"0.1.0\",\"all_yanked\":false,\"per_version_eligibility\":[],\"untrusted_license\":\"MIT\",\"releases\":[{\"version\":\"0.1.0\",\"blood_name\":\"alice.freshdep\",\"legacy_single_name\":false,\"tree_hash\":\"${P1B_HASH_B}\",\"commit_sha\":\"${P1B_SHA_B}\",\"source_kind\":\"git\",\"source_url\":\"https://github.com/alice/freshdep\",\"source_ref\":\"refs/tags/v0.1.0\",\"source_subpath\":\"\",\"caps\":[],\"has_ffi\":false,\"has_callbacks\":false,\"zero_cap\":true,\"zero_unsafe\":true,\"zero_ffi\":true,\"publish_method\":\"sshsig\",\"published_at_epoch\":9000000000,\"cooldown_until_epoch\":9999999999,\"cooldown_until_utc\":\"2286-11-20T17:46:39Z\",\"yanked\":false,\"selected_blood_version\":\"0.0.26\",\"verification_state\":\"pending\",\"verified_arches\":[],\"failed_arches\":[],\"pending_arches\":[],\"error_arches\":[],\"test_state\":\"unknown\",\"lint_warnings\":-1,\"proved_count\":0,\"checked_count\":0,\"required_authority\":{\"caps_unrestricted\":false,\"caps\":[],\"allow_ffi\":false,\"dep_has_ffi\":false,\"allow_callbacks\":[],\"requires_human_approval\":false}}]}",
+            }
+        }
+        if url.ends_with("/v1/packages/alice.freshdep/0.1.0/card.json") {
+            return HttpResp {
+                status: 200u16,
+                body: "{\"schema_version\":1,\"kind\":\"registry_pkg\",\"blood_name\":\"alice.freshdep\",\"scope\":\"alice\",\"pkg_slug\":\"freshdep\",\"version\":\"0.1.0\",\"yanked\":false,\"cooldown_until_epoch\":9999999999,\"tree_hash\":\"${P1B_HASH_B}\",\"commit_sha\":\"${P1B_SHA_B}\",\"deps\":[]}",
+            }
+        }
+        if url.ends_with("/v1/index/spoof.pkg/index.json") {
+            return HttpResp { status: 200u16, body: "{\"schema_version\":1,\"blood_name\":\"evil.other\",\"releases\":[]}" }
+        }
+        if url.ends_with("/v1/index/broken.dep/index.json") {
+            return HttpResp { status: 500u16, body: "{\"ok\":false,\"error\":{\"code\":\"db_error\",\"message\":\"boom\",\"hint\":\"\"}}" }
+        }
+        if url.ends_with("/v1/packages/alice.brokenroot/0.1.0/card.json") {
+            return HttpResp {
+                status: 200u16,
+                body: "{\"schema_version\":1,\"blood_name\":\"alice.brokenroot\",\"version\":\"0.1.0\",\"yanked\":false,\"cooldown_until_epoch\":100,\"tree_hash\":\"${P1B_HASH_A}\",\"commit_sha\":\"${P1B_SHA_A}\",\"deps\":[{\"dep_name\":\"broken.dep\",\"version_req\":\"0.1.0\",\"is_test_dep\":false}]}",
+            }
+        }
+        if url.ends_with("/v1/auth/status") {
+            if bearer == Option.Some("bp_tok_0000000000000000000000000000000000000000000000000000000000000001") {
+                return HttpResp {
+                    status: 200u16,
+                    body: "{\"schema_version\":1,\"ok\":true,\"scope\":\"bluet\",\"status\":\"claimed\",\"session_expires_at_epoch\":1800000000,\"ssh_key_count\":1,\"oidc_policy_count\":2}",
+                }
+            }
+            return HttpResp { status: 401u16, body: "{\"ok\":false,\"error\":{\"code\":\"unauthenticated\",\"message\":\"invalid token\",\"hint\":\"\"}}" }
+        }
+        if url.ends_with("/v1/auth/keys") {
+            return HttpResp {
+                status: 200u16,
+                body: "{\"schema_version\":1,\"ok\":true,\"scope\":\"bluet\",\"keys\":[{\"id\":7,\"principal\":\"bluet@bloodpool.dev\",\"public_key\":\"ssh-ed25519 AAAA\",\"verified_at_epoch\":1700000000}]}",
+            }
+        }
+        if url.ends_with("/v1/auth/vcs") {
+            return HttpResp {
+                status: 200u16,
+                body: "{\"schema_version\":1,\"ok\":true,\"scope\":\"bluet\",\"accounts\":[{\"id\":11,\"instance_origin\":\"https://github.com\",\"subject_kind\":\"github_user\",\"subject_id\":\"42\",\"login\":\"bluet\",\"is_public\":false,\"verified_at_epoch\":1700000000}]}",
+            }
+        }
+        if url.contains("/v1/auth/oidc") {
+            return HttpResp {
+                status: 200u16,
+                body: "{\"schema_version\":1,\"ok\":true,\"scope\":\"bluet\",\"policies\":[{\"id\":21,\"scope_id\":1,\"package_id\":2,\"blood_name\":\"bluet.fletcher4\",\"slug\":\"fletcher4\",\"operation\":\"publish\",\"vcs_instance_origin\":\"https://github.com\",\"immutable_owner_id\":\"42\",\"immutable_repo_id\":\"900123\",\"workflow_path\":\".github/workflows/publish.yml\",\"ref_prefix\":\"refs/tags/\",\"verified_at_epoch\":1700000000}]}",
+            }
+        }
+        HttpResp { status: 404u16, body: "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"not found\",\"hint\":\"\"}}" }
+    }
+
+    fn post_json(url: str, body_json: str, bearer: Option<str>, _timeout_secs: u64) -> HttpResp fails { std.sys.IoError } {
+        if url.ends_with("/v1/auth/keys") {
+            return HttpResp {
+                status: 201u16,
+                body: "{\"schema_version\":1,\"ok\":true,\"scope\":\"bluet\",\"key\":{\"id\":8,\"principal\":\"bluet@bloodpool.dev\",\"public_key\":\"ssh-ed25519 AAAA\",\"verified_at_epoch\":1700000001}}",
+            }
+        }
+        if url.ends_with("/v1/auth/keys/revoke") {
+            return HttpResp { status: 200u16, body: "{\"schema_version\":1,\"ok\":true,\"key_id\":8,\"revoked_at_epoch\":1700000002}" }
+        }
+        if url.ends_with("/v1/auth/vcs/visibility") {
+            return HttpResp {
+                status: 200u16,
+                body: "{\"schema_version\":1,\"ok\":true,\"account\":{\"id\":11,\"instance_origin\":\"https://github.com\",\"subject_kind\":\"github_user\",\"subject_id\":\"42\",\"login\":\"bluet\",\"is_public\":true,\"verified_at_epoch\":1700000000}}",
+            }
+        }
+        if url.ends_with("/v1/auth/vcs/revoke") {
+            return HttpResp { status: 200u16, body: "{\"schema_version\":1,\"ok\":true,\"account_id\":11,\"revoked_at_epoch\":1700000005,\"sessions_revoked\":true}" }
+        }
+        if url.ends_with("/v1/auth/oidc") {
+            return HttpResp {
+                status: 201u16,
+                body: "{\"schema_version\":1,\"ok\":true,\"scope\":\"bluet\",\"policy\":{\"id\":22,\"scope_id\":1,\"package_id\":2,\"blood_name\":\"bluet.fletcher4\",\"slug\":\"fletcher4\",\"operation\":\"publish\",\"vcs_instance_origin\":\"https://github.com\",\"immutable_owner_id\":\"42\",\"immutable_repo_id\":\"900123\",\"workflow_path\":\".github/workflows/publish.yml\",\"ref_prefix\":\"refs/tags/\",\"verified_at_epoch\":1700000003}}",
+            }
+        }
+        if url.ends_with("/v1/auth/oidc/revoke") {
+            return HttpResp { status: 200u16, body: "{\"schema_version\":1,\"ok\":true,\"policy_id\":22,\"revoked_at_epoch\":1700000004}" }
+        }
+        if url.ends_with("/v1/auth/logout") {
+            return HttpResp { status: 200u16, body: "{\"schema_version\":1,\"ok\":true,\"revoked\":true}" }
+        }
+        if url.ends_with("/v1/releases/yank") {
+            if bearer == Option.Some("OIDC_TEST_JWT") && body_json.contains("\"auth_method\":\"oidc\"") {
+                return HttpResp { status: 200u16, body: "{\"schema_version\":1,\"ok\":true,\"address\":\"bluet/fletcher4\",\"version\":\"0.1.0\",\"yanked_at_epoch\":1700000010}" }
+            }
+            if body_json.contains("\"auth_method\":\"sshsig\"") && body_json.contains("BEGIN SSH SIGNATURE") && body_json.contains("\"sshsig_audience\":\"https://bloodpool.dev\"") {
+                return HttpResp { status: 200u16, body: "{\"schema_version\":1,\"ok\":true,\"address\":\"bluet/fletcher4\",\"version\":\"0.1.0\",\"yanked_at_epoch\":1700000011}" }
+            }
+            return HttpResp { status: 403u16, body: "{\"ok\":false,\"error\":{\"code\":\"unauthorized\",\"message\":\"bad auth\",\"hint\":\"\"}}" }
+        }
+        HttpResp { status: 404u16, body: "{\"ok\":false,\"error\":{\"code\":\"not_found\",\"message\":\"not found\",\"hint\":\"\"}}" }
+    }
+}
+
+test "P1-B HTTP helpers, PKCE S256 RFC 7636 vector, RFC 8709 Ed25519 keys, Git remote normalization, loopback callback, and 0600 credentials" {
+    // 1. RFC 7636 Appendix B S256 test vector
+    assert compute_pkce_s256_cli("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    // 2. RFC 3339 UTC epoch formatting (2026-01-01T00:00:00Z = 1767225600)
+    assert format_utc_epoch_cli(1_767_225_600i64) == "2026-01-01T00:00:00Z"
+    // 3. Bearer charset guard blocks curl config escapes & newlines
+    assert is_safe_bearer_token("bp_tok_abcdef0123456789")
+    assert !is_safe_bearer_token("bad\"\\r\\nX-Evil: 1")
+    // 4. Curl status tail parser
+    let parsed_c = parse_curl_status_tail("{\"ok\":true}\n201\n")
+    assert parsed_c == Option.Some(HttpResp { status: 201u16, body: "{\"ok\":true}" })
+    // 5. Git remote SSH/HTTPS normalization (strips default `:22`, rejects custom SSH/HTTPS ports!) + public IP SSRF check!
+    assert normalize_git_remote_to_https("git@github.com:bluet/fletcher4.blood.git") == Option.Some("https://github.com/bluet/fletcher4.blood")
+    assert normalize_git_remote_to_https("ssh://git@gitlab.com:22/org/sub/pkg.git") == Option.Some("https://gitlab.com/org/sub/pkg")
+    assert normalize_git_remote_to_https("ssh://git@github.com:2222/org/pkg.git") is Option.None
+    assert normalize_git_remote_to_https("https://github.com:8443/org/pkg.git") is Option.None
+    assert normalize_git_remote_to_https("https://codeberg.org/alice/core.git") == Option.Some("https://codeberg.org/alice/core")
+    assert is_public_resolved_ip("1.1.1.1") && is_public_resolved_ip("2606:4700:4700::1111")
+    assert !is_public_resolved_ip("127.0.0.1") && !is_public_resolved_ip("10.0.0.1") && !is_public_resolved_ip("172.16.0.1")
+    assert !is_public_resolved_ip("192.168.1.1") && !is_public_resolved_ip("169.254.169.254") && !is_public_resolved_ip("100.64.0.1")
+    assert !is_public_resolved_ip("::1") && !is_public_resolved_ip("fc00::1") && !is_public_resolved_ip("fe80::1") && !is_public_resolved_ip("::ffff:127.0.0.1")
+    // 6. Loopback OAuth callback request parser + C1 control-char sanitization + empty `--key` rejection
+    let cb = parse_loopback_callback_request("GET /callback?code=abc123&state=st_xyz%21 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    assert cb == Option.Some(("abc123", "st_xyz!"))
+    assert parse_loopback_callback_request("GET /favicon.ico HTTP/1.1\r\n\r\n") is Option.None
+    let c1_bytes: Vec<u8> = ['a', 0xc2u8, 0x9bu8, '3', '1', 'm', 'b']
+    assert sanitize_terminal_line(std.text.from_utf8_lossy(c1_bytes.view_of())) == "a 31mb"
+    assert parse_cli_args(["yank", "--key", "", "bluet.fletcher4@0.1.0"]) is CliCommand.UsageError { code: "invalid_key_path", .. }
+    assert parse_cli_args(["publish", "--key", ""]) is CliCommand.UsageError { code: "invalid_key_path", .. }
+    // 7. RFC 8709 Ed25519 key normalizer strips trailing untrusted comments
+    let ed_blob: Vec<u8> = [
+        0u8, 0u8, 0u8, 11u8, 's', 's', 'h', '-', 'e', 'd', '2', '5', '5', '1', '9',
+        0u8, 0u8, 0u8, 32u8,
+    ]
+    for i in 0u64..32u64 { ed_blob.push((i + 7u64).to_u8()) }
+    let ed_b64 = std.enc.base64_str(ed_blob.view_of(), std.enc.Base64.Standard)
+    assert normalize_ssh_ed25519_pubkey_cli("ssh-ed25519 ${ed_b64} untrusted@laptop") == Option.Some("ssh-ed25519 ${ed_b64}")
+    assert normalize_ssh_ed25519_pubkey_cli("ssh-rsa ${ed_b64}") is Option.None
+    // 8. Per-registry isolated 0600 credential store
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let cfg_dir = make_scratch_dir_named("creds-test")?
+        defer remove_tree_best_effort(cfg_dir)
+        let patch = std.sys.EnvPatch.new().set("BLOODPOOL_CONFIG_DIR", cfg_dir)?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let tok_dev = "bp_tok_0000000000000000000000000000000000000000000000000000000000000001"
+            let tok_io = "bp_tok_0000000000000000000000000000000000000000000000000000000000000002"
+            save_stored_credential(StoredCredential { registry: "https://bloodpool.dev", scope: "bluet", token: tok_dev.clone(), expires_at_epoch: 1800000000i64 })?
+            save_stored_credential(StoredCredential { registry: "https://bloodpool.io", scope: "bluet_stg", token: tok_io.clone(), expires_at_epoch: 1800000000i64 })?
+            let got_dev = load_stored_credential("https://bloodpool.dev")?
+            let got_io = load_stored_credential("https://bloodpool.io")?
+            assert got_dev is Option.Some(c) && c.scope == "bluet" && c.token == tok_dev
+            assert got_io is Option.Some(c) && c.scope == "bluet_stg" && c.token == tok_io
+            assert remove_stored_credential("https://bloodpool.dev")?
+            assert load_stored_credential("https://bloodpool.dev")? is Option.None
+            assert load_stored_credential("https://bloodpool.io")? is Option.Some(_)
+
+            // NO_PROXY bypass rules work for `*`, exact hosts, and `.suffix` domains!
+            assert host_bypasses_proxy_list("bloodpool.dev", "*")
+            assert host_bypasses_proxy_list("api.bloodpool.dev", ".bloodpool.dev,localhost")
+            assert host_bypasses_proxy_list("bloodpool.dev", "bloodpool.dev:443")
+            assert !host_bypasses_proxy_list("bloodpool.dev", "example.com,.internal")
+
+            // Unsupported future schema_version=2 AND corrupt credentials.json MUST fail loudly without overwriting!
+            let cred_path = "${cfg_dir}/credentials.json"
+            std.sys.Fs.write(cred_path, std.bytes.of_str("{\"schema_version\":2,\"entries\":[]}\n"))?
+            let v2_blocked = try {
+                save_stored_credential(StoredCredential { registry: "https://bloodpool.dev", scope: "bluet", token: tok_dev.clone(), expires_at_epoch: 1800000000i64 })?
+                false
+            } catch {
+                std.sys.IoError { .. } => true
+            }
+            assert v2_blocked
+            std.sys.Fs.write(cred_path, std.bytes.of_str("{corrupt_json"))?
+            let corrupt_blocked = try {
+                save_stored_credential(StoredCredential { registry: "https://bloodpool.dev", scope: "bluet", token: tok_dev, expires_at_epoch: 1800000000i64 })?
+                false
+            } catch {
+                std.sys.IoError { .. } => true
+            }
+            assert corrupt_blocked
+            assert std.sys.Fs.read_text(cred_path)? == "{corrupt_json"
+        }
+    }
+}
+
+test "P1-B registry search, info, publish status, auth, full-graph cooldown fail-closed, yanked hard-fail, and real SSHSIG yank" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.SystemProcess, std.sys.Random.Live, std.sys.SystemStdio, MockRegistryHttp } {
+        let work = make_scratch_dir_named("p1b-e2e")?
+        defer remove_tree_best_effort(work)
+        let cfg_dir = "${work}/cfg"
+
+        // 1. `bloodpool search`
+        let sr = run_search(SearchCliArgs { query: "fletcher", zero_cap: true, verified: false, limit: 25i64, cursor: 0i64, global: GlobalCliOpts {} })
+        assert sr.ok && sr.count == 1u64 && sr.packages[0u64].blood_name == "bluet.fletcher4"
+
+        // 2. `bloodpool info`: official `.Blood`, registry pkg, index name-spoofing rejection!
+        let off_i = run_info(InfoCliArgs {
+            spec: "csv", target_parsed: bloodpool.core.ParsedTarget.OfficialBloodPkg { name: "csv" }, global: GlobalCliOpts {},
+        })
+        assert off_i.ok && off_i.kind == "official_blood_pkg" && off_i.url == "https://bloodpool.dev/official/csv"
+        let reg_i = run_info(InfoCliArgs {
+            spec: "bluet.fletcher4",
+            target_parsed: bloodpool.core.ParsedTarget.RegistryPkg { blood_name: "bluet.fletcher4", scope: "bluet", pkg_slug: "fletcher4", version: Option.None },
+            global: GlobalCliOpts {},
+        })
+        assert reg_i.ok && reg_i.selected_version == "0.1.0" && reg_i.card is Option.Some(_)
+        let spoof_i = run_info(InfoCliArgs {
+            spec: "spoof.pkg",
+            target_parsed: bloodpool.core.ParsedTarget.RegistryPkg { blood_name: "spoof.pkg", scope: "spoof", pkg_slug: "pkg", version: Option.None },
+            global: GlobalCliOpts {},
+        })
+        assert !spoof_i.ok && spoof_i.error is Option.Some(e) && e.code == "index_name_mismatch"
+
+        // 3. `bloodpool publish status`
+        let ps = run_publish_status(PublishStatusCliArgs { spec: Option.Some("bluet.fletcher4@0.1.0"), global: GlobalCliOpts {} })
+        assert ps.ok && ps.verification_state == "multi_arch_passed" && ps.test_state == "passed" && ps.hint.contains("all target architectures")
+
+        // 4. Full-graph 24h cooldown fail-closed!
+        //    - `bluet.fletcher4@0.1.0` itself is PAST cooldown (`cooldown_until_epoch=1000`),
+        //      but its transitive dep `alice.freshdep@0.1.0` IS in cooldown (`9999999999`) -> MUST catch!
+        let (idx_opt, _) = fetch_sparse_index_cli("https://bloodpool.dev", "bluet.fletcher4")
+        let Option.Some(idx) = idx_opt else { assert false; return }
+        let Option.Some(rel_010) = find_release_by_ver_cli(idx.releases.view_of(), "0.1.0") else { assert false; return }
+        let empty_lock: [bloodpool.core.LockedDepInfo; 0] = []
+        let (cds, fatal1) = check_full_graph_cooldown_cli("https://bloodpool.dev", "bluet.fletcher4", rel_010, empty_lock, 2_000_000_000i64)
+        assert fatal1 is Option.None && cds.len() == 1u64 && cds[0u64].blood_name == "alice.freshdep" && !cds[0u64].direct
+        //    - When `alice.freshdep@0.1.0` is ALREADY frozen in `package.lock` -> exempt!
+        let frozen_lock: [bloodpool.core.LockedDepInfo; 1] = [bloodpool.core.LockedDepInfo {
+            name: "alice.freshdep", url: "https://github.com/alice/freshdep", version: "0.1.0",
+            git_ref: "v0.1.0", commit: P1B_SHA_B, hash: P1B_HASH_B, path: "",
+        }]
+        let (cds_frozen, fatal2) = check_full_graph_cooldown_cli("https://bloodpool.dev", "bluet.fletcher4", rel_010, frozen_lock, 2_000_000_000i64)
+        assert fatal2 is Option.None && cds_frozen.len() == 0u64
+        //    - Frozen lock entry with DIFFERENT commit/hash MUST NOT bypass cooldown!
+        let stale_lock: [bloodpool.core.LockedDepInfo; 1] = [bloodpool.core.LockedDepInfo {
+            name: "alice.freshdep", url: "https://github.com/alice/freshdep", version: "0.1.0",
+            git_ref: "v0.1.0", commit: P1B_SHA_A, hash: P1B_HASH_A, path: "",
+        }]
+        let (cds_stale, fatal_stale) = check_full_graph_cooldown_cli("https://bloodpool.dev", "bluet.fletcher4", rel_010, stale_lock, 2_000_000_000i64)
+        assert fatal_stale is Option.None && cds_stale.len() == 1u64
+        //    - Post-resolve `verify_resolved_lock_entries_cli` MUST reject moved-tag transitive dep (wrong commit/hash) AND unattested version!
+        let moved_tag_lock: [bloodpool.core.LockedDepInfo; 1] = [bloodpool.core.LockedDepInfo {
+            name: "alice.freshdep", url: "https://github.com/alice/freshdep", version: "0.1.0",
+            git_ref: "v0.1.0", commit: P1B_SHA_A, hash: P1B_HASH_A, path: "",
+        }]
+        let (_, moved_err) = verify_resolved_lock_entries_cli("https://bloodpool.dev", "bluet.fletcher4", moved_tag_lock, empty_lock, 2_000_000_000i64)
+        assert moved_err is Option.Some(me) && me.code == "transitive_integrity_mismatch"
+        let ghost_ver_lock: [bloodpool.core.LockedDepInfo; 1] = [bloodpool.core.LockedDepInfo {
+            name: "alice.freshdep", url: "https://github.com/alice/freshdep", version: "7.7.7",
+            git_ref: "v7.7.7", commit: P1B_SHA_A, hash: P1B_HASH_A, path: "",
+        }]
+        let (_, ghost_err) = verify_resolved_lock_entries_cli("https://bloodpool.dev", "bluet.fletcher4", ghost_ver_lock, empty_lock, 2_000_000_000i64)
+        assert ghost_err is Option.Some(ge) && ge.code == "transitive_integrity_mismatch"
+
+        //    - When transitive dep Sparse Index returns 500 -> FAIL CLOSED (`cooldown_check_failed`)!
+        let broken_root = SparseReleaseEntryCli {
+            version: "0.1.0", blood_name: "alice.brokenroot", tree_hash: P1B_HASH_A,
+            commit_sha: P1B_SHA_A, source_url: "https://github.com/alice/brokenroot",
+            cooldown_until_epoch: 100i64, yanked: false,
+        }
+        let (_, fatal3) = check_full_graph_cooldown_cli("https://bloodpool.dev", "alice.brokenroot", broken_root, empty_lock, 2_000_000_000i64)
+        assert fatal3 is Option.Some(fe) && fe.code == "cooldown_check_failed"
+
+        // 5. Approval argv for registry exit-3 MUST pin exact `@<ver>` AND `--hash`!
+        let unv_args = AddArgs {
+            spec: "bluet.fletcher4",
+            target_parsed: bloodpool.core.ParsedTarget.RegistryPkg { blood_name: "bluet.fletcher4", scope: "bluet", pkg_slug: "fletcher4", version: Option.None },
+            name: "", tag: "", rev: "", subpath: "", version_floor: "", expected_hash: "",
+            caps: [], allow_ffi: false, allow_callbacks: [], allow_recent: false, allow_insecure_http: false,
+            is_test: false, dry_run: false, global: GlobalCliOpts {},
+        }
+        let (app_argv, app_cmd) = build_approval_argv(unv_args, ApprovalDelta { needs_recent: true, pinned_spec: "bluet.fletcher4@0.1.0", pinned_hash: P1B_HASH_A })
+        assert app_argv[app_argv.len() - 1u64] == "bluet.fletcher4@0.1.0"
+        assert app_cmd.contains("--allow-recent") && app_cmd.contains("--hash ${P1B_HASH_A}") && app_cmd.contains("bluet.fletcher4@0.1.0")
+
+        // 6. Real `ssh-keygen` Ed25519 signing + 0600 permission guard + real `ssh-keygen -Y verify` with EXACT server namespaces!
+        let key_priv = "${work}/id_ed25519"
+        let key_pub = "${key_priv}.pub"
+        let empty_ks: [str; 0] = []
+        let empty_vs: [str; 0] = []
+        let kg_out = run_cmd("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key_priv.clone()], "", Option.Some(child_env_allowlisted(empty_ks, empty_vs)), 15u64)?
+        assert exit_code_of(kg_out.status) == 0u8
+        // Make key group/world-readable (0644) -> MUST be rejected!
+        let ch_bad = run_cmd("chmod", ["644", key_priv.clone()], "", Option.Some(child_env_allowlisted(empty_ks, empty_vs)), 5u64)?
+        assert exit_code_of(ch_bad.status) == 0u8
+        assert validate_ssh_private_key_file(key_priv) is Option.Some(ke) && ke.code == "ssh_key_insecure_permissions"
+        // Tighten to 0600 -> verify real `ssh-keygen -Y verify` accepts EXACT server namespace `bloodpool.publish.v1`
+        // AND rejects mismatched namespace! Also verify `.pub` selector passes `validate_ssh_private_key_file` even at 0644!
+        let ch_ok = run_cmd("chmod", ["600", key_priv.clone()], "", Option.Some(child_env_allowlisted(empty_ks, empty_vs)), 5u64)?
+        assert exit_code_of(ch_ok.status) == 0u8
+        assert validate_ssh_private_key_file(key_pub) is Option.None
+        assert CLI_SSHSIG_PUBLISH_NS == "bloodpool.publish.v1" && CLI_SSHSIG_YANK_NS == "bloodpool.yank.v1"
+        let test_msg = "test-publish-payload\n"
+        let (pub_sig_opt, _) = sign_sshsig_cli(key_priv, CLI_SSHSIG_PUBLISH_NS, test_msg)
+        let Option.Some(pub_sig) = pub_sig_opt else { assert false; return }
+        let pub_line = std.sys.Fs.read_text(key_pub)?.trim()
+        let allowed_file = "${work}/allowed_signers"
+        let sig_file = "${work}/test.sig"
+        let msg_file = "${work}/test.msg"
+        std.sys.Fs.write(allowed_file, std.bytes.of_str("bluet@bloodpool.dev ${pub_line}\n"))?
+        std.sys.Fs.write(sig_file, std.bytes.of_str("${pub_sig}\n"))?
+        std.sys.Fs.write(msg_file, std.bytes.of_str(test_msg))?
+        let ver_ok = run_cmd(
+            "sh",
+            ["-c", "ssh-keygen -Y verify -f \"$1\" -I \"$2\" -n \"$3\" -s \"$4\" < \"$5\"", "sh", allowed_file.clone(), "bluet@bloodpool.dev", "bloodpool.publish.v1", sig_file.clone(), msg_file.clone()],
+            "", Option.Some(child_env_allowlisted(empty_ks, empty_vs)), 15u64,
+        )?
+        assert exit_code_of(ver_ok.status) == 0u8
+        let ver_bad_ns = run_cmd(
+            "sh",
+            ["-c", "ssh-keygen -Y verify -f \"$1\" -I \"$2\" -n \"$3\" -s \"$4\" < \"$5\"", "sh", allowed_file.clone(), "bluet@bloodpool.dev", "bloodpool-publish", sig_file, msg_file.clone()],
+            "", Option.Some(child_env_allowlisted(empty_ks, empty_vs)), 15u64,
+        )?
+        assert exit_code_of(ver_bad_ns.status) != 0u8
+        let (yank_sig_opt, _) = sign_sshsig_cli(key_priv, CLI_SSHSIG_YANK_NS, test_msg)
+        let Option.Some(yank_sig) = yank_sig_opt else { assert false; return }
+        let ysig_file = "${work}/yank.sig"
+        std.sys.Fs.write(ysig_file, std.bytes.of_str("${yank_sig}\n"))?
+        let ver_yank_ok = run_cmd(
+            "sh",
+            ["-c", "ssh-keygen -Y verify -f \"$1\" -I \"$2\" -n \"$3\" -s \"$4\" < \"$5\"", "sh", allowed_file, "bluet@bloodpool.dev", "bloodpool.yank.v1", ysig_file, msg_file],
+            "", Option.Some(child_env_allowlisted(empty_ks, empty_vs)), 15u64,
+        )?
+        assert exit_code_of(ver_yank_ok.status) == 0u8
+        let y_ssh = run_yank(YankCliArgs {
+            blood_name: "bluet.fletcher4", version: "0.1.0", reason: "test advisory",
+            key_path: key_priv, principal: "bluet@bloodpool.dev", dry_run: false, global: GlobalCliOpts {},
+        })
+        assert y_ssh.ok && y_ssh.auth_method == "sshsig" && y_ssh.yanked_at_epoch == 1700000011i64
+
+        // OIDC yank via `BLOODPOOL_OIDC_TOKEN` + Auth status/key add/list/revoke/logout!
+        let patch = std.sys.EnvPatch.new()
+            .set("BLOODPOOL_CONFIG_DIR", cfg_dir)?
+            .set("BLOODPOOL_OIDC_TOKEN", "OIDC_TEST_JWT")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let y_oidc = run_yank(YankCliArgs {
+                blood_name: "bluet.fletcher4", version: "0.1.0", reason: "ci advisory",
+                key_path: "", principal: "", dry_run: false, global: GlobalCliOpts {},
+            })
+            assert y_oidc.ok && y_oidc.auth_method == "oidc" && y_oidc.yanked_at_epoch == 1700000010i64
+
+            save_stored_credential(StoredCredential {
+                registry: "https://bloodpool.dev", scope: "bluet",
+                token: "bp_tok_0000000000000000000000000000000000000000000000000000000000000001",
+                expires_at_epoch: 1800000000i64,
+            })?
+            let ast = run_auth(AuthCliArgs { subcommand_path: ["auth", "status"], positionals: [], global: GlobalCliOpts {} })
+            assert ast.ok && ast.scope == "bluet" && ast.ssh_key_count == 1u64 && ast.oidc_policy_count == 2i64
+            let akl = run_auth(AuthCliArgs { subcommand_path: ["auth", "key", "list"], positionals: [], global: GlobalCliOpts {} })
+            assert akl.ok && akl.keys.len() == 1u64 && akl.keys[0u64].id == 7i64
+            let aka = run_auth(AuthCliArgs { subcommand_path: ["auth", "key", "add"], positionals: [key_pub], principal: "bluet@bloodpool.dev", global: GlobalCliOpts {} })
+            assert aka.ok && aka.keys.len() == 1u64 && aka.keys[0u64].id == 8i64
+            let akr = run_auth(AuthCliArgs { subcommand_path: ["auth", "key", "revoke"], positionals: ["8"], global: GlobalCliOpts {} })
+            assert akr.ok && akr.revoked_key_id == Option.Some(8i64)
+
+            // P2-C2: live CLI wiring for `auth vcs` & `auth oidc` + strict parser & fail-closed checks!
+            assert parse_cli_args(["auth", "oidc", "list", "--package", "   "]) is CliCommand.UsageError { code: "invalid_package", .. }
+            assert parse_cli_args(["auth", "oidc", "list", "--package", "std.utils"]) is CliCommand.Auth { .. }
+            assert parse_cli_args(["auth", "oidc", "add", "bluet.fletcher4", "--operation", "delete"]) is CliCommand.UsageError { code: "invalid_operation", .. }
+            assert parse_cli_args(["auth", "oidc", "add", "bluet.fletcher4", "--ref-prefix", "refs/heads/main"]) is CliCommand.UsageError { code: "invalid_ref_prefix", .. }
+            assert parse_cli_args(["auth", "oidc", "add", "bluet.fletcher4", "--ref-prefix", "refs/tags/release.lock/"]) is CliCommand.UsageError { code: "invalid_ref_prefix", .. }
+            assert parse_cli_args(["auth", "oidc", "add", "bluet.fletcher4", "--operation", "yank", "--ref-prefix", "refs/heads/.hidden"]) is CliCommand.UsageError { code: "invalid_ref_prefix", .. }
+            assert parse_cli_args(["auth", "oidc", "add", "bluet.fletcher4", "--workflow", "/etc/passwd"]) is CliCommand.UsageError { code: "invalid_workflow_path", .. }
+            // Staging `.io` package URL MUST be rejected when `--registry` defaults to production `.dev`!
+            assert parse_cli_args(["auth", "oidc", "add", "https://bloodpool.io/p/bluet.fletcher4"]) is CliCommand.UsageError { code: "registry_mismatch", .. }
+            // Search cursor keeps 12-digit cap while positive DB ID parser supports full 19-digit i64!
+            assert parse_cli_args(["search", "--cursor", "1000000000000"]) is CliCommand.UsageError { code: "invalid_cursor", .. }
+            let url_oidc = parse_cli_args(["auth", "oidc", "add", "https://bloodpool.dev/p/bluet.fletcher4", "--owner-id", "42", "--repo-id", "900123", "--workflow", ".github/workflows/publish.yml"])
+            let CliCommand.Auth { args: url_oidc_args } = url_oidc else { assert false; return }
+            assert url_oidc_args.positionals[0u64] == "bluet.fletcher4"
+            assert parse_pos_i64_cli("1000000000001") == Option.Some(1_000_000_000_001i64)
+            // Missing required `is_public` or missing `accounts`/`policies` arrays MUST fail closed on decode!
+            let bad_vis_dec = try { let _ = std.json.decode<AuthVcsAccountCli>("{\"id\":1}")?; false } catch { std.json.Bad { .. } => true }
+            assert bad_vis_dec
+            let bad_vlist_dec = try { let _ = std.json.decode<CliVcsListResp>("{\"ok\":true}")?; false } catch { std.json.Bad { .. } => true }
+            assert bad_vlist_dec
+            let bad_olist_dec = try { let _ = std.json.decode<CliOidcListResp>("{\"ok\":true}")?; false } catch { std.json.Bad { .. } => true }
+            assert bad_olist_dec
+
+            let avcs = run_auth(AuthCliArgs { subcommand_path: ["auth", "vcs", "list"], positionals: [], global: GlobalCliOpts {} })
+            assert avcs.ok && avcs.vcs_accounts.len() == 1u64 && avcs.vcs_accounts[0u64].id == 11i64
+            let avis = run_auth(AuthCliArgs { subcommand_path: ["auth", "vcs", "visibility"], positionals: ["11", "public"], global: GlobalCliOpts {} })
+            assert avis.ok && avis.vcs_accounts.len() == 1u64 && avis.vcs_accounts[0u64].is_public
+            // Requesting `private` while stub returns `is_public: true` MUST fail closed!
+            let avis_bad = run_auth(AuthCliArgs { subcommand_path: ["auth", "vcs", "visibility"], positionals: ["11", "private"], global: GlobalCliOpts {} })
+            assert !avis_bad.ok && avis_bad.error is Option.Some(vbe) && vbe.code == "invalid_vcs_visibility_response"
+            let aol = run_auth(AuthCliArgs { subcommand_path: ["auth", "oidc", "list"], positionals: [], package_filter: "fletcher4", global: GlobalCliOpts {} })
+            assert aol.ok && aol.oidc_policies.len() == 1u64 && aol.oidc_policy_count == 1i64 && aol.oidc_policies[0u64].id == 21i64
+            let aoa_miss = run_auth(AuthCliArgs { subcommand_path: ["auth", "oidc", "add"], positionals: ["bluet.fletcher4"], global: GlobalCliOpts {} })
+            assert !aoa_miss.ok && aoa_miss.exit_code == 2u8
+            // Stub returns repo_id 900123; requesting repo_id 999999 MUST fail closed on response mismatch!
+            let aoa_mis = run_auth(AuthCliArgs {
+                subcommand_path: ["auth", "oidc", "add"], positionals: ["bluet.fletcher4"],
+                oidc_owner_id: "42", oidc_repo_id: "999999", oidc_workflow: ".github/workflows/publish.yml",
+                global: GlobalCliOpts {},
+            })
+            assert !aoa_mis.ok && aoa_mis.error is Option.Some(ome) && ome.code == "invalid_oidc_add_response"
+            let aoa = run_auth(AuthCliArgs {
+                subcommand_path: ["auth", "oidc", "add"], positionals: ["bluet.fletcher4"],
+                oidc_owner_id: "42", oidc_repo_id: "900123", oidc_workflow: ".github/workflows/publish.yml",
+                global: GlobalCliOpts {},
+            })
+            assert aoa.ok && aoa.oidc_policies.len() == 1u64 && aoa.oidc_policy_count == 1i64 && aoa.oidc_policies[0u64].id == 22i64
+            let aor = run_auth(AuthCliArgs { subcommand_path: ["auth", "oidc", "revoke"], positionals: ["22"], global: GlobalCliOpts {} })
+            assert aor.ok && aor.revoked_policy_id == Option.Some(22i64)
+            // Token-checked removal MUST NOT delete a concurrently refreshed credential with a different token!
+            assert !remove_stored_credential("https://bloodpool.dev", Option.Some("bp_tok_different"))?
+            assert load_stored_credential("https://bloodpool.dev")? is Option.Some(_)
+            let aun = run_auth(AuthCliArgs { subcommand_path: ["auth", "vcs", "unlink"], positionals: ["11"], global: GlobalCliOpts {} })
+            assert aun.ok && aun.revoked_account_id == Option.Some(11i64) && load_stored_credential("https://bloodpool.dev")? is Option.None
+
+            // Re-save cred to test `auth logout` cleanly too!
+            save_stored_credential(StoredCredential {
+                registry: "https://bloodpool.dev", scope: "bluet",
+                token: "bp_tok_0000000000000000000000000000000000000000000000000000000000000001",
+                expires_at_epoch: 1800000000i64,
+            })?
+            let alo = run_auth(AuthCliArgs { subcommand_path: ["auth", "logout"], positionals: [], global: GlobalCliOpts {} })
+            assert alo.ok && load_stored_credential("https://bloodpool.dev")? is Option.None
+        }
+    }
+}

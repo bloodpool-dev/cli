@@ -1,0 +1,117 @@
+namespace bloodpool.core
+
+@derive(std.Eq, std.Show)
+pub struct DepInfo {
+    pub name: str
+    pub source_kind: str
+    pub url: str
+    pub tag: str
+    pub branch: str
+    pub rev: str
+    pub path: str
+    pub version: str
+    pub hash: str = ""
+    pub caps: Vec<str>
+    pub allow_ffi: bool
+    pub allow_callbacks: Vec<str>
+    pub is_test: bool
+}
+
+@derive(std.Eq, std.Show)
+pub struct PackageInfo {
+    pub name: str
+    pub version: str
+    pub src_dir: str
+    pub entry: str
+    pub has_caps: bool
+    pub caps: Vec<str>
+    pub has_ffi: bool
+    pub deps: Vec<DepInfo>
+    pub test_deps: Vec<DepInfo>
+}
+
+@derive(std.Eq, std.Show)
+pub struct LockedDepInfo {
+    pub name: str
+    pub url: str
+    pub version: str
+    pub git_ref: str
+    pub commit: str
+    pub hash: str
+    pub path: str
+}
+
+priv fn convert_dep(d: bluet.blood_manifest.DepInfo) -> DepInfo {
+    DepInfo {
+        name: d.name.clone(),
+        source_kind: d.source_kind.clone(),
+        url: d.url.clone(),
+        tag: d.tag.clone(),
+        branch: d.branch.clone(),
+        rev: d.rev.clone(),
+        path: d.path.clone(),
+        version: d.version.clone(),
+        hash: d.hash.clone(),
+        caps: d.caps.clone(),
+        allow_ffi: d.allow_ffi,
+        allow_callbacks: d.allow_callbacks.clone(),
+        is_test: d.is_test,
+    }
+}
+
+/// Parses `package.blood` via our published zero-cap `bluet.blood_manifest` package.
+pub fn parse_package_manifest(text: str) -> PackageInfo {
+    let p = bluet.blood_manifest.parse_package_manifest(text)
+    let deps: Vec<DepInfo> = []
+    for d in p.deps { deps.push(convert_dep(d)) }
+    let test_deps: Vec<DepInfo> = []
+    for td in p.test_deps { test_deps.push(convert_dep(td)) }
+    PackageInfo {
+        name: p.name,
+        version: p.version,
+        src_dir: p.src_dir,
+        entry: p.entry,
+        has_caps: p.has_caps,
+        caps: p.caps,
+        has_ffi: p.has_ffi,
+        deps,
+        test_deps,
+    }
+}
+
+/// Parses `workspace.blood` via our published zero-cap `bluet.blood_manifest` package.
+pub fn parse_workspace_manifest(text: str) -> Vec<str> {
+    bluet.blood_manifest.parse_workspace_manifest(text)
+}
+
+/// Parses `package.lock` via our published zero-cap `bluet.blood_manifest` package.
+pub fn parse_package_lock(text: str) -> Vec<LockedDepInfo> {
+    let out: Vec<LockedDepInfo> = []
+    for l in bluet.blood_manifest.parse_package_lock(text) {
+        out.push(LockedDepInfo {
+            name: l.name.clone(),
+            url: l.url.clone(),
+            version: l.version.clone(),
+            git_ref: l.git_ref.clone(),
+            commit: l.commit.clone(),
+            hash: l.hash.clone(),
+            path: l.path.clone(),
+        })
+    }
+    out
+}
+
+/// Losslessly replaces `Package.name` (and matching `Package.entry` prefix) after enforcing
+/// Bloodpool's canonical two-segment naming rules, dogfooding `bluet.blood_manifest`.
+pub fn patch_package_name(manifest_text: str, old_name: str, new_name: str) -> Option<str> {
+    if !(validate_package_name(new_name) is NameStatus.ValidTwoSegment { .. }) {
+        return Option.None
+    }
+    bluet.blood_manifest.patch_package_name(manifest_text, old_name, new_name)
+}
+
+/// Losslessly inserts or updates `version:` inside a `.Git { ... }` dependency block,
+/// dogfooding `bluet.blood_manifest`.
+pub fn patch_dep_version_floor(manifest_text: str, dep_name: str, version_floor: str) -> Option<str> {
+    bluet.blood_manifest.patch_dep_version_floor(manifest_text, dep_name, version_floor)
+}

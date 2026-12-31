@@ -1,0 +1,681 @@
+namespace bloodpool.core
+
+/// Universal deterministic target classification shared across ALL Bloodpool CLI commands
+/// (`docs/ux-ax-user-stories.md` §1.1). Classifies strictly by syntax with zero filesystem
+/// probing and zero per-command reinterpretation.
+@derive(std.Eq, std.Show)
+pub enum ParsedTarget {
+    LocalPath {
+        path: str
+    }
+    RegistryPkg {
+        blood_name: str
+        scope: str
+        pkg_slug: str
+        version: Option<str>
+    }
+    OfficialBloodPkg {
+        name: str
+    }
+    RemoteVcs {
+        provider: str
+        url: str
+        owner_path: str
+        repo: str
+        ref_name: str
+        is_insecure_http: bool
+    }
+    Ambiguous {
+        raw: str
+        code: str
+        message: str
+        hint: str
+    }
+}
+
+/// Returns true iff `s` contains no NUL, CR, or LF control characters (dogfooding `bluet.shellquote`).
+pub fn is_safe_cli_arg(s: str) -> bool {
+    bluet.shellquote.is_safe_arg(s)
+}
+
+/// POSIX single-quote shell escaping (`'` -> `'\''`) dogfooding `bluet.shellquote`.
+pub fn shell_quote_posix(s: str) -> str {
+    bluet.shellquote.quote_posix(s)
+}
+
+/// Strict POSIX command formatter dogfooding `bluet.shellquote`.
+pub fn try_format_argv_posix(argv: [str]) -> Option<str> {
+    bluet.shellquote.try_format_argv(argv)
+}
+
+/// Formats an argv array as a copy-paste POSIX command string dogfooding `bluet.shellquote`.
+pub fn format_argv_posix(argv: [str]) -> str {
+    bluet.shellquote.format_argv(argv)
+}
+
+priv fn is_ascii_alpha_t(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ascii_lower_t(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push(b + 32u8) } else { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn contains_nul_or_newline(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == '\r' || b == '\n' || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn contains_control_or_space(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn contains_encoded_sep_or_dot(s: str) -> bool {
+    let low = ascii_lower_t(s)
+    low.contains("%2f") || low.contains("%5c") || low.contains("%2e") || low.contains("%00")
+}
+
+priv fn count_byte(s: str, ch: u8) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == ch { c += 1u64 }
+    }
+    c
+}
+
+priv fn split_once_byte(s: str, ch: u8) -> Option<(str, str)> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == ch {
+            return Option.Some((s[0u64..i].clone(), s[(i + 1u64)..s.len()].clone()))
+        }
+    }
+    Option.None
+}
+
+priv fn is_valid_hostname_str(h: str) -> bool {
+    if h.len() == 0u64 || h.len() > 253u64 { return false }
+    if h.starts_with(".") || h.ends_with(".") || h.starts_with("-") || h.ends_with("-") || h.contains("..") {
+        return false
+    }
+    for label in h.split(".") {
+        if label.len() == 0u64 || label.len() > 63u64 || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for i in 0u64..label.len() {
+            let b = label.byte(i)
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+priv fn parse_strict_port(s: str) -> Option<u16> {
+    if s.len() == 0u64 || s.len() > 5u64 || s.byte(0u64) == '0' { return Option.None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 65_535u64 { return Option.None }
+    }
+    if acc == 0u64 { Option.None } else { Option.Some(acc.to_u16()) }
+}
+
+/// Parses and validates `host[:port]` authority (rejecting userinfo, empty host, invalid port,
+/// leading-zero port, query/fragment) returning `(lowercase_host, explicit_port)`.
+priv fn parse_valid_authority(authority: str) -> Option<(str, Option<u16>)> {
+    if authority.len() == 0u64 || authority.contains("@") || authority.contains("?") || authority.contains("#") || authority.contains("[") {
+        return Option.None
+    }
+    if count_byte(authority, ':') > 1u64 { return Option.None }
+    let (raw_h, port_opt): (str, Option<u16>) = match split_once_byte(authority, ':') {
+        Option.Some((h, p_str)) => {
+            let Option.Some(p) = parse_strict_port(p_str) else { return Option.None }
+            (h, Option.Some(p))
+        }
+        Option.None => (authority.clone(), Option.None)
+    }
+    let low_h = ascii_lower_t(raw_h)
+    if !is_valid_hostname_str(low_h) { return Option.None }
+    Option.Some((low_h, port_opt))
+}
+
+/// Canonicalizes a strict `https://` VCS/registry origin (lowercase host, rejects userinfo/path/
+/// query/fragment/trailing-dot/invalid-port, strips default `:443` so `https://github.com:443`
+/// and `https://github.com` always produce identical canonical origins!).
+pub fn canonicalize_https_origin(raw: str) -> Option<str> {
+    if !raw.starts_with("https://") || contains_control_or_space(raw) || raw.contains("\\") {
+        return Option.None
+    }
+    let rest = raw[8u64..raw.len()]
+    if rest.contains("/") || rest.contains("?") || rest.contains("#") { return Option.None }
+    let Option.Some((host, port_opt)) = parse_valid_authority(rest) else { return Option.None }
+    if !host.contains(".") { return Option.None }
+    match port_opt {
+        Option.Some(p) if p != 443u16 => Option.Some("https://${host}:${p}")
+        _ => Option.Some("https://${host}")
+    }
+}
+
+/// Normalizes an `https://` repository URL for prefix-conflict & source identity comparison
+/// (canonicalizes origin stripping `:443`, strips trailing `/` and single trailing `.git`, rejects empty/malformed).
+pub fn normalize_https_repo_url(raw: str) -> Option<str> {
+    if !raw.starts_with("https://") || contains_control_or_space(raw) || raw.contains("\\") || raw.contains("?") || raw.contains("#") {
+        return Option.None
+    }
+    let rest = raw[8u64..raw.len()]
+    let Option.Some((auth, path_raw)) = split_once_byte(rest, '/') else { return Option.None }
+    let Option.Some(origin) = canonicalize_https_origin("https://${auth}") else { return Option.None }
+    let clean_p = path_raw.clone()
+    while clean_p.ends_with("/") && clean_p.len() > 0u64 {
+        clean_p = clean_p[0u64..(clean_p.len() - 1u64)].clone()
+    }
+    if clean_p.ends_with(".git") && clean_p.len() > 4u64 {
+        clean_p = clean_p[0u64..(clean_p.len() - 4u64)].clone()
+    }
+    if clean_p.len() == 0u64 { return Option.None }
+    for seg in clean_p.split("/") {
+        if seg.len() == 0u64 || seg == "." || seg == ".." { return Option.None }
+    }
+    Option.Some("${origin}/${clean_p}")
+}
+
+priv fn is_vcs_seg_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.'
+}
+
+priv fn is_valid_vcs_segment(seg: str) -> bool {
+    if seg.len() == 0u64 || seg.len() > 100u64 || seg == "." || seg == ".." {
+        return false
+    }
+    if seg.starts_with("-") || seg.starts_with(".") || seg.ends_with(".") { return false }
+    for i in 0u64..seg.len() {
+        if !is_vcs_seg_char(seg.byte(i)) { return false }
+    }
+    true
+}
+
+/// Validates a Git ref name per `git check-ref-format` / Blood `manifest/parse.blood:729-739`:
+/// permits valid Git tag characters (including `+` in `v1.2.3+build`) while forbidding control/space,
+/// `~`, `^`, `:`, `?`, `*`, `[`, `\`, `@`, `..`, `//`, leading `-`, and per-segment leading `.`,
+/// trailing `.`, or `.lock`.
+priv fn is_valid_git_ref(r: str) -> bool {
+    if r.len() == 0u64 || r.len() > 128u64 { return false }
+    if r.starts_with("-") || r.starts_with("/") || r.ends_with("/") || r.contains("..") || r.contains("//") || r.contains("@") {
+        return false
+    }
+    for seg in r.split("/") {
+        if seg.len() == 0u64 || seg.starts_with(".") || seg.ends_with(".") || seg.ends_with(".lock") {
+            return false
+        }
+        for i in 0u64..seg.len() {
+            let b = seg.byte(i)
+            if b <= 32u8 || b == 127u8 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn matches_registry_authority(host: str, port_opt: Option<u16>, registry_hosts: [str]) -> bool {
+    let eff = match port_opt {
+        Option.Some(p) if p != 443u16 => "${host}:${p}"
+        _ => host.clone()
+    }
+    for h in registry_hosts {
+        let low_cfg = ascii_lower_t(h)
+        if low_cfg == eff { return true }
+        if eff == host && low_cfg == "${host}:443" { return true }
+    }
+    false
+}
+
+priv fn validate_registry_version(ver: str) -> Option<str> {
+    if ver.len() == 0u64 || ver.len() > 128u64 || ver.contains("+") {
+        return Option.None
+    }
+    if !is_valid_semver(ver) { return Option.None }
+    Option.Some(ver.clone())
+}
+
+priv fn parse_registry_pkg_str(raw: str, name_part: str, ver_opt: Option<str>) -> ParsedTarget {
+    if ver_opt is Option.Some(v) {
+        if validate_registry_version(v) is Option.None {
+            return ParsedTarget.Ambiguous {
+                raw: raw.clone(),
+                code: "invalid_version",
+                message: "invalid SemVer 2.0.0 version '${v}' in '${raw}' (no leading 'v' or '+build' metadata)",
+                hint: "use strict SemVer like `${name_part}@0.1.0`",
+            }
+        }
+    }
+    match validate_package_name(name_part) {
+        NameStatus.ValidTwoSegment { scope, pkg } => ParsedTarget.RegistryPkg {
+            blood_name: name_part.clone(),
+            scope,
+            pkg_slug: pkg,
+            version: ver_opt.clone(),
+        }
+        NameStatus.LegacySingleSegment { name } => ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "ambiguous_single_segment",
+            message: "single-segment name '${name}' is ambiguous and cannot be resolved directly from the registry",
+            hint: "specify a two-segment package like `<scope>.${name}`, a local path `./${name}`, or a VCS source `github:<owner>/<repo>@<tag>`",
+        }
+        NameStatus.Invalid { code, message, hint } => ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code,
+            message,
+            hint,
+        }
+    }
+}
+
+priv struct VcsSchemeSpec {
+    pub provider: str
+    pub base_origin: str
+    pub allow_nested: bool
+}
+
+priv fn parse_vcs_shorthand(raw: str, scheme: VcsSchemeSpec, rest: str) -> ParsedTarget {
+    let provider = scheme.provider
+    let base_origin = scheme.base_origin
+    let allow_nested = scheme.allow_nested
+    if contains_encoded_sep_or_dot(rest) || rest.contains("\\") {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_vcs_spec",
+            message: "malformed VCS target '${raw}'",
+            hint: "use `${provider}:<owner>/<repo>[@<tag>]` without encoded separators or backslashes",
+        }
+    }
+    if count_byte(rest, '@') > 1u64 {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_vcs_spec",
+            message: "VCS target '${raw}' contains multiple '@' characters",
+            hint: "specify at most one `@<ref>` suffix",
+        }
+    }
+    let (repo_path, ref_name) = match split_once_byte(rest, '@') {
+        Option.Some((p, r)) => {
+            if !is_valid_git_ref(r) {
+                return ParsedTarget.Ambiguous {
+                    raw: raw.clone(),
+                    code: "invalid_git_ref",
+                    message: "invalid Git ref '${r}' in '${raw}'",
+                    hint: "use a valid tag or commit SHA (no leading '-', leading/trailing '.', or '.lock')",
+                }
+            }
+            (p, r)
+        }
+        Option.None => (rest.clone(), "")
+    }
+    let segs = repo_path.split("/")
+    let seg_ok = if allow_nested { segs.len() >= 2u64 } else { segs.len() == 2u64 }
+    if !seg_ok {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_vcs_spec",
+            message: "VCS target '${raw}' must have `<owner>/<repo>` path segments",
+            hint: "example: `${provider}:bluet/fletcher4.blood@v0.1.0`",
+        }
+    }
+    for s in segs {
+        if !is_valid_vcs_segment(s) {
+            return ParsedTarget.Ambiguous {
+                raw: raw.clone(),
+                code: "invalid_vcs_spec",
+                message: "invalid repository path segment '${s}' in '${raw}'",
+                hint: "check owner and repository names",
+            }
+        }
+    }
+    let raw_repo = segs[segs.len() - 1u64]
+    let repo = if raw_repo.ends_with(".git") && raw_repo.len() > 4u64 {
+        let stripped = raw_repo[0u64..(raw_repo.len() - 4u64)].clone()
+        if !is_valid_vcs_segment(stripped) {
+            return ParsedTarget.Ambiguous {
+                raw: raw.clone(),
+                code: "invalid_vcs_spec",
+                message: "invalid repository name '${raw_repo}' in '${raw}'",
+                hint: "check repository name before '.git'",
+            }
+        }
+        stripped
+    } else {
+        raw_repo.clone()
+    }
+    let owner_path = segs[0u64].clone()
+    for i in 1u64..(segs.len() - 1u64) {
+        owner_path = "${owner_path}/${segs[i]}"
+    }
+    ParsedTarget.RemoteVcs {
+        provider: provider.clone(),
+        url: "${base_origin}/${owner_path}/${repo}.git",
+        owner_path,
+        repo,
+        ref_name,
+        is_insecure_http: false,
+    }
+}
+
+priv fn parse_http_url_target(raw: str, is_http: bool, registry_hosts: [str]) -> ParsedTarget {
+    if contains_encoded_sep_or_dot(raw) || raw.contains("\\") {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_url",
+            message: "URL '${raw}' contains forbidden characters or encoded separators",
+            hint: "pass a clean HTTPS repository or Bloodpool package URL",
+        }
+    }
+    let scheme_len: u64 = if is_http { 7u64 } else { 8u64 }
+    let after_scheme = raw[scheme_len..raw.len()]
+    let (authority, path_rest) = match split_once_byte(after_scheme, '/') {
+        Option.Some((a, p)) => (a, p)
+        Option.None => (after_scheme.clone(), "")
+    }
+    let Option.Some((host_only, port_opt)) = parse_valid_authority(authority) else {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_url_authority",
+            message: "URL '${raw}' has an invalid authority (invalid host/port or forbidden userinfo)",
+            hint: "use `https://host/owner/repo` without embedded credentials",
+        }
+    }
+    // Rule 2: Any URL on a configured Bloodpool registry host MUST be an HTTPS `/p/<name>[/<ver>]` URL
+    // (NEVER fall through to RemoteVcs for `/u/bluet` or `http://bloodpool.dev/p/...`!)
+    if matches_registry_authority(host_only, port_opt, registry_hosts) {
+        if is_http {
+            return ParsedTarget.Ambiguous {
+                raw: raw.clone(),
+                code: "insecure_registry_url",
+                message: "registry URL '${raw}' must use HTTPS",
+                hint: "use `https://${host_only}/p/<scope>.<pkg>` or `<scope>.<pkg>` directly",
+            }
+        }
+        if !path_rest.starts_with("p/") {
+            return ParsedTarget.Ambiguous {
+                raw: raw.clone(),
+                code: "invalid_registry_url",
+                message: "'${raw}' is a Bloodpool registry URL, not a package page (`/p/<scope>.<pkg>`)",
+                hint: "pass a package URL `https://${host_only}/p/<scope>.<pkg>[/<version>]` or `<scope>.<pkg>`",
+            }
+        }
+        let trimmed_p = path_rest[2u64..path_rest.len()]
+        let clean_p = if trimmed_p.ends_with("/") && trimmed_p.len() > 1u64 {
+            trimmed_p[0u64..(trimmed_p.len() - 1u64)].clone()
+        } else {
+            trimmed_p.clone()
+        }
+        let segs = clean_p.split("/")
+        if segs.len() == 1u64 && segs[0u64].len() > 0u64 {
+            return parse_registry_pkg_str(raw, segs[0u64], Option.None)
+        }
+        if segs.len() == 2u64 && segs[0u64].len() > 0u64 && segs[1u64].len() > 0u64 {
+            return parse_registry_pkg_str(raw, segs[0u64], Option.Some(segs[1u64].clone()))
+        }
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_registry_url",
+            message: "unrecognized Bloodpool package URL '${raw}'",
+            hint: "expected `https://${host_only}/p/<scope>.<pkg>[/<version>]`",
+        }
+    }
+    if path_rest.len() == 0u64 || path_rest.contains("?") || path_rest.contains("#") {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_vcs_url",
+            message: "Git repository URL '${raw}' must include a repository path without query or fragment",
+            hint: "use `https://github.com/<owner>/<repo>` and pass `--tag` or `--rev`",
+        }
+    }
+    if count_byte(path_rest, '@') > 0u64 {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "inline_ref_on_https_url",
+            message: "do not embed `@ref` inside HTTPS URL '${raw}'",
+            hint: "pass `--tag <tag>` or `--rev <sha>`, or use `github:<owner>/<repo>@<ref>`",
+        }
+    }
+    let segs = path_rest.split("/")
+    let clean_segs: Vec<str> = []
+    for s in segs {
+        if s.len() > 0u64 { clean_segs.push(s.clone()) }
+    }
+    let prov = if host_only == "github.com" { "github" }
+        else if host_only == "gitlab.com" { "gitlab" }
+        else if host_only == "codeberg.org" { "codeberg" }
+        else { "git" }
+    // GitHub & Codeberg strictly require repository-root `<owner>/<repo>` (reject `/tree/main` browser URLs!)
+    let seg_count_ok = if prov == "github" || prov == "codeberg" {
+        clean_segs.len() == 2u64
+    } else {
+        clean_segs.len() >= 2u64
+    }
+    if !seg_count_ok {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_vcs_url",
+            message: "Git repository URL '${raw}' must be a cloneable repository root (`<owner>/<repo>`)",
+            hint: "use `https://${host_only}/<owner>/<repo>` and pass `--tag` / `--path` instead of browser URLs",
+        }
+    }
+    for s in clean_segs {
+        if !is_valid_vcs_segment(s) {
+            return ParsedTarget.Ambiguous {
+                raw: raw.clone(),
+                code: "invalid_vcs_url",
+                message: "invalid path segment '${s}' in URL '${raw}'",
+                hint: "verify the repository URL",
+            }
+        }
+    }
+    let raw_repo = clean_segs[clean_segs.len() - 1u64]
+    let repo = if raw_repo.ends_with(".git") && raw_repo.len() > 4u64 {
+        raw_repo[0u64..(raw_repo.len() - 4u64)].clone()
+    } else {
+        raw_repo.clone()
+    }
+    let owner_path = clean_segs[0u64].clone()
+    for i in 1u64..(clean_segs.len() - 1u64) {
+        owner_path = "${owner_path}/${clean_segs[i]}"
+    }
+    ParsedTarget.RemoteVcs {
+        provider: prov,
+        url: raw.clone(),
+        owner_path,
+        repo,
+        ref_name: "",
+        is_insecure_http: is_http,
+    }
+}
+
+priv fn is_sep_byte(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+/// Validates a local filesystem path against Windows Alternate Data Streams (`:stream`)
+/// while permitting the single leading drive designator (`C:\...` / `C:/...`).
+priv fn local_path_has_forbidden_colon(raw: str, has_drive_prefix: bool) -> bool {
+    let start: u64 = if has_drive_prefix { 2u64 } else { 0u64 }
+    for i in start..raw.len() {
+        if raw.byte(i) == ':' { return true }
+    }
+    false
+}
+
+/// Classifies `<TARGET>` strictly by syntax (zero filesystem probing, zero per-command drift):
+/// 1. `LocalPath` (`.`, `..`, `./...`, `../...`, `/...`, Windows `.\`, `..\`, `C:\`, `C:/`;
+///    allows spaces inside local paths; rejects UNC/mixed-sep `//`/`\\`/`/\`/`\/`, device paths,
+///    drive-relative `C:foo`, Windows ADS `:` streams, and literal `~/`)
+/// 2. Pasted Bloodpool `RegistryUrl` (`https://<registry_host>/p/<name>[/<ver>]`) -> `RegistryPkg`
+/// 3. `RemoteVcs` (`github:`, `gitlab:`, `codeberg:`, `https://`, flagged `http://`)
+/// 4. `OfficialBloodPkg` (exact match in versioned `OFFICIAL_BLOOD_PACKAGES`; unknown fails closed!)
+/// 5. `RegistryPkg` (`<scope>.<pkg>[@<ver>]`)
+/// 6. `Ambiguous` (everything else -> exit `2` with actionable hint).
+pub fn parse_target(raw: str, registry_hosts: [str]) -> ParsedTarget {
+    if raw.len() == 0u64 || raw.len() > 512u64 || contains_nul_or_newline(raw) {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_target",
+            message: "target cannot be empty, exceed 512 bytes, or contain NUL/newline characters",
+            hint: "pass `./path`, `<scope>.<pkg>`, or `github:<owner>/<repo>@<tag>`",
+        }
+    }
+    if raw.starts_with("-") {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "flag_as_target",
+            message: "target '${raw}' cannot start with '-'",
+            hint: "check your flags or use `./${raw}` for a local path",
+        }
+    }
+    if raw.starts_with("~/") || raw == "~" {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "unexpanded_tilde",
+            message: "literal tilde path '${raw}' is not expanded automatically",
+            hint: "pass an absolute path or leave `~` unquoted for your shell to expand",
+        }
+    }
+    // Reject ALL UNC / mixed-separator / Windows device path prefixes (`//`, `\\`, `/\`, `\/`)!
+    if raw.len() >= 2u64 && is_sep_byte(raw.byte(0u64)) && is_sep_byte(raw.byte(1u64)) {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "unsupported_path_form",
+            message: "UNC and Windows device paths ('${raw}') are not supported",
+            hint: "use a local `./...`, `../...`, `/...`, or `C:\\...` path",
+        }
+    }
+
+    // Rule 1: Explicit LocalPath (permits spaces inside explicit paths, blocks Windows ADS `:`)
+    if raw == "." || raw == ".." || raw.starts_with("./") || raw.starts_with("../") || raw.starts_with("/")
+        || raw.starts_with(".\\") || raw.starts_with("..\\")
+    {
+        if local_path_has_forbidden_colon(raw, false) {
+            return ParsedTarget.Ambiguous {
+                raw: raw.clone(),
+                code: "unsupported_path_form",
+                message: "local path '${raw}' contains ':' (Windows ADS / stream syntax is forbidden)",
+                hint: "remove ':' from the filesystem path",
+            }
+        }
+        return ParsedTarget.LocalPath { path: raw.clone() }
+    }
+    if raw.len() >= 2u64 && is_ascii_alpha_t(raw.byte(0u64)) && raw.byte(1u64) == ':' {
+        if raw.len() >= 3u64 && is_sep_byte(raw.byte(2u64)) {
+            if local_path_has_forbidden_colon(raw, true) {
+                return ParsedTarget.Ambiguous {
+                    raw: raw.clone(),
+                    code: "unsupported_path_form",
+                    message: "local path '${raw}' contains an extra ':' (Windows ADS is forbidden)",
+                    hint: "remove extra ':' from the filesystem path",
+                }
+            }
+            return ParsedTarget.LocalPath { path: raw.clone() }
+        }
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "drive_relative_path",
+            message: "drive-relative Windows path '${raw}' is ambiguous",
+            hint: "use an absolute path like `C:\\dir` or relative `.\\dir`",
+        }
+    }
+
+    // All non-local targets forbid spaces and ASCII control bytes!
+    if contains_control_or_space(raw) {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_target",
+            message: "remote or package target '${raw}' cannot contain whitespace or control characters",
+            hint: "for a local path with spaces, prefix explicitly with `./`",
+        }
+    }
+
+    // Rules 2 & 3: Explicit URL & VCS schemes (strict anchored allowlist!)
+    if raw.starts_with("https://") {
+        return parse_http_url_target(raw, false, registry_hosts)
+    }
+    if raw.starts_with("http://") {
+        return parse_http_url_target(raw, true, registry_hosts)
+    }
+    if raw.starts_with("github:") {
+        return parse_vcs_shorthand(raw, VcsSchemeSpec { provider: "github", base_origin: "https://github.com", allow_nested: false }, raw[7u64..raw.len()])
+    }
+    if raw.starts_with("gitlab:") {
+        return parse_vcs_shorthand(raw, VcsSchemeSpec { provider: "gitlab", base_origin: "https://gitlab.com", allow_nested: true }, raw[7u64..raw.len()])
+    }
+    if raw.starts_with("codeberg:") {
+        return parse_vcs_shorthand(raw, VcsSchemeSpec { provider: "codeberg", base_origin: "https://codeberg.org", allow_nested: false }, raw[9u64..raw.len()])
+    }
+    if raw.contains(":") {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "unsupported_scheme",
+            message: "unsupported target scheme in '${raw}'",
+            hint: "supported schemes are `https://`, `github:`, `gitlab:`, and `codeberg:`",
+        }
+    }
+    if raw.contains("/") || raw.contains("\\") {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "ambiguous_slash_target",
+            message: "target '${raw}' contains a path separator without an explicit local prefix",
+            hint: "for a local directory write `./${raw}`; for a published package use dot syntax `<scope>.<pkg>`; for an unmigrated Git repo use `github:<owner>/<repo>@<tag>`",
+        }
+    }
+
+    // Split optional single `@<ver>` for OfficialBloodPkg / RegistryPkg
+    if count_byte(raw, '@') > 1u64 {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "invalid_target",
+            message: "target '${raw}' contains multiple '@' characters",
+            hint: "specify at most one `@<version>` suffix like `bluet.fletcher4@0.1.0`",
+        }
+    }
+    let (name_part, ver_opt): (str, Option<str>) = match split_once_byte(raw, '@') {
+        Option.Some((n, v)) => (n, Option.Some(v))
+        Option.None => (raw.clone(), Option.None)
+    }
+
+    // Rule 4: Versioned OfficialBloodPkg catalog (fail closed for unknown sub-names under official heads!)
+    if is_official_blood_package(name_part) {
+        if ver_opt is Option.Some(_) {
+            return ParsedTarget.Ambiguous {
+                raw: raw.clone(),
+                code: "official_version_not_supported",
+                message: "official Blood package '${name_part}' tracks the active Blood toolchain and does not take `@version`",
+                hint: "run `bloodpool add ${name_part}` without `@version`",
+            }
+        }
+        return ParsedTarget.OfficialBloodPkg { name: name_part }
+    }
+    if is_under_official_head(name_part) {
+        return ParsedTarget.Ambiguous {
+            raw: raw.clone(),
+            code: "unknown_official_package",
+            message: "'${name_part}' uses an official Blood namespace head but is not in the Blood ${OFFICIAL_BLOOD_CATALOG_VERSION} official catalog",
+            hint: "check `blood pkg search` for exact official package names (e.g. `sql.pg`, `http.tls`)",
+        }
+    }
+
+    // Rule 5 & 6: Official 2+-segment RegistryPkg vs Ambiguous bare single-segment name
+    parse_registry_pkg_str(raw, name_part, ver_opt)
+}

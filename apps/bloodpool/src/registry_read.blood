@@ -1,0 +1,711 @@
+namespace bloodpool.cli
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RequiredAuthorityCli {
+    pub caps_unrestricted: bool = false
+    pub caps: Vec<str> = []
+    pub allow_ffi: bool = false
+    pub dep_has_ffi: bool = false
+    pub allow_callbacks: Vec<str> = []
+    pub requires_human_approval: bool = false
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReleaseDepDocCli {
+    pub dep_name: str = ""
+    pub version_req: str = ""
+    pub caps: Vec<str> = []
+    pub allow_ffi: bool = false
+    pub allow_callbacks: Vec<str> = []
+    pub is_test_dep: bool = false
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct VersionEligibilityCli {
+    pub version: str = ""
+    pub eligible: bool = false
+    pub reason: str = ""
+    pub cooldown_until_epoch: i64 = 0i64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SparseReleaseEntryCli {
+    pub version: str
+    pub blood_name: str
+    pub legacy_single_name: bool = false
+    pub tree_hash: str
+    pub commit_sha: str
+    pub source_kind: str = "git"
+    pub source_url: str
+    pub source_ref: str = ""
+    pub source_subpath: str = ""
+    pub caps: Vec<str> = []
+    pub has_ffi: bool = false
+    pub has_callbacks: bool = false
+    pub zero_cap: bool = false
+    pub zero_unsafe: bool = false
+    pub zero_ffi: bool = true
+    pub publish_method: str = ""
+    pub published_at_epoch: i64 = 0i64
+    pub cooldown_until_epoch: i64
+    pub cooldown_until_utc: str = ""
+    pub yanked: bool
+    pub selected_blood_version: str = ""
+    pub verification_state: str = "pending"
+    pub verified_arches: Vec<str> = []
+    pub failed_arches: Vec<str> = []
+    pub pending_arches: Vec<str> = []
+    pub error_arches: Vec<str> = []
+    pub test_state: str = "unknown"
+    pub lint_warnings: i64 = -1i64
+    pub proved_count: i64 = 0i64
+    pub checked_count: i64 = 0i64
+    pub required_authority: RequiredAuthorityCli = RequiredAuthorityCli {}
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SparseIndexDocCli {
+    pub schema_version: u64
+    pub kind: str = ""
+    pub blood_name: str
+    pub scope: str = ""
+    pub pkg_slug: str = ""
+    pub purl: str = ""
+    pub legacy_single_name: bool = false
+    pub claim_status: str = ""
+    pub collision_count: i64 = 0i64
+    pub canonical_repo_url: str = ""
+    pub recommended_version: Option<str> = Option.None
+    pub latest_version: str = ""
+    pub all_yanked: bool = false
+    pub per_version_eligibility: Vec<VersionEligibilityCli> = []
+    pub untrusted_license: str = ""
+    pub releases: Vec<SparseReleaseEntryCli>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AxCompatRowCli {
+    pub blood_version: str = ""
+    pub target_arch: str = ""
+    pub check_ok: bool = false
+    pub test_ok: bool = false
+    pub test_state: str = "unknown"
+    pub lint_warnings: i64 = -1i64
+    pub proved_count: i64 = 0i64
+    pub checked_count: i64 = 0i64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AxCardDocCli {
+    pub schema_version: u64
+    pub kind: str = ""
+    pub blood_name: str
+    pub scope: str = ""
+    pub pkg_slug: str = ""
+    pub purl: str = ""
+    pub version: str
+    pub legacy_single_name: bool = false
+    pub claim_status: str = ""
+    pub yanked: bool
+    pub collision_count: i64 = 0i64
+    pub tree_hash: str
+    pub commit_sha: str
+    pub published_at_epoch: i64 = 0i64
+    pub cooldown_until_epoch: i64
+    pub cooldown_until_utc: str = ""
+    pub selected_blood_version: str = ""
+    pub verification_state: str = "pending"
+    pub verified_arches: Vec<str> = []
+    pub failed_arches: Vec<str> = []
+    pub pending_arches: Vec<str> = []
+    pub error_arches: Vec<str> = []
+    pub test_state: str = "unknown"
+    pub lint_warnings: i64 = -1i64
+    pub proved_count: i64 = 0i64
+    pub checked_count: i64 = 0i64
+    pub install_command: str = ""
+    pub pinned_install_command: str = ""
+    pub requires_human: bool = false
+    pub approval_argv: Vec<str> = []
+    pub approval_command: str = ""
+    pub required_authority: RequiredAuthorityCli = RequiredAuthorityCli {}
+    pub zero_cap: bool = false
+    pub zero_unsafe: bool = false
+    pub zero_ffi: bool = true
+    pub caps: Vec<str> = []
+    pub deps: Vec<ReleaseDepDocCli>
+    pub untrusted_license: str = ""
+    pub untrusted_description: str = ""
+    pub toolchain_compat: Vec<AxCompatRowCli> = []
+    pub public_api_sigs: str = ""
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchPackageItemCli {
+    pub kind: str = ""
+    pub blood_name: str = ""
+    pub scope: str = ""
+    pub pkg_slug: str = ""
+    pub claim_status: str = ""
+    pub recommended_version: Option<str> = Option.None
+    pub latest_version: str = ""
+    pub all_yanked: bool = false
+    pub selected_blood_version: str = ""
+    pub verification_state: str = "pending"
+    pub verified_arches: Vec<str> = []
+    pub failed_arches: Vec<str> = []
+    pub pending_arches: Vec<str> = []
+    pub error_arches: Vec<str> = []
+    pub test_state: str = "unknown"
+    pub lint_warnings: i64 = -1i64
+    pub proved_count: i64 = 0i64
+    pub checked_count: i64 = 0i64
+    pub zero_cap: bool = false
+    pub zero_unsafe: bool = false
+    pub zero_ffi: bool = true
+    pub required_authority: RequiredAuthorityCli = RequiredAuthorityCli {}
+    pub requires_human: bool = false
+    pub install_command: str = ""
+    pub approval_argv: Vec<str> = []
+    pub approval_command: str = ""
+    pub cooldown_until_epoch: i64 = 0i64
+    pub cooldown_until_utc: str = ""
+    pub untrusted_description: str = ""
+    pub untrusted_license: str = ""
+    pub url: str = ""
+    pub markdown_url: str = ""
+    pub index_url: str = ""
+}
+
+@derive(std.Json)
+priv struct ServerSearchRespCli {
+    pub schema_version: u64 = 1u64
+    pub ok: bool = false
+    pub query: str = ""
+    pub zero_cap: bool = false
+    pub verified: bool = false
+    pub count: u64 = 0u64
+    pub has_more: bool = false
+    pub next_cursor: Option<i64> = Option.None
+    pub packages: Vec<SearchPackageItemCli> = []
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: Option<CliErrorDetail>
+    pub registry: str
+    pub query: str
+    pub zero_cap: bool
+    pub verified: bool
+    pub count: u64
+    pub has_more: bool
+    pub next_cursor: Option<i64>
+    pub packages: Vec<SearchPackageItemCli>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct InfoReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: Option<CliErrorDetail>
+    pub kind: str
+    pub registry: str
+    pub blood_name: str
+    pub requested_version: Option<str>
+    pub selected_version: str
+    pub url: str
+    pub install_command: str
+    pub index: Option<SparseIndexDocCli>
+    pub card: Option<AxCardDocCli>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PublishStatusReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: Option<CliErrorDetail>
+    pub registry: str
+    pub blood_name: str
+    pub version: str
+    pub yanked: bool
+    pub selected_blood_version: str
+    pub verification_state: str
+    pub verified_arches: Vec<str>
+    pub failed_arches: Vec<str>
+    pub pending_arches: Vec<str>
+    pub error_arches: Vec<str>
+    pub test_state: str
+    pub lint_warnings: i64
+    pub proved_count: i64
+    pub checked_count: i64
+    pub cooldown_until_epoch: i64
+    pub cooldown_until_utc: str
+    pub url: str
+    pub card_url: str
+    pub hint: str
+}
+
+/// Fetches and validates `/v1/index/{blood_name}/index.json`.
+/// Returns `(Option.Some(doc), Option.None)` on 200, or `(Option.None, Option.Some(err))` on 404/network/decode error.
+pub fn fetch_sparse_index_cli(
+    registry: str,
+    blood_name: str,
+) -> (Option<SparseIndexDocCli>, Option<CliErrorDetail>) needs { RegistryHttp } {
+    let url = "${registry}/v1/index/${blood_name}/index.json"
+    let resp = try { RegistryHttp.get_json(url, Option.None, 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return (Option.None, Option.Some(CliErrorDetail {
+                code: "registry_unreachable",
+                message: "failed to fetch Sparse Index for '${blood_name}' (${kind}): ${path}",
+                hint: "verify network connectivity and `--registry ${registry}`",
+            }))
+        }
+    }
+    if resp.status == 404u16 {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "package_not_found",
+            message: "package '${blood_name}' was not found on ${registry}",
+            hint: "search available packages with `bloodpool search ${blood_name}`",
+        }))
+    }
+    if resp.status != 200u16 {
+        return (Option.None, Option.Some(parse_server_api_error(resp, "registry_error")))
+    }
+    let decoded: Option<SparseIndexDocCli> = try {
+        Option.Some(std.json.decode<SparseIndexDocCli>(resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "invalid_index_json",
+            message: "registry returned malformed Sparse Index JSON for '${blood_name}'",
+            hint: "retry shortly or inspect ${url}",
+        }))
+    }
+    if doc.schema_version != 1u64 {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "unsupported_index_schema",
+            message: "unsupported Sparse Index schema_version=${doc.schema_version} for '${blood_name}'",
+            hint: "upgrade the `bloodpool` CLI",
+        }))
+    }
+    if doc.blood_name != blood_name {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "index_name_mismatch",
+            message: "Sparse Index returned package '${doc.blood_name}' instead of requested '${blood_name}'",
+            hint: "refusing mismatched index metadata",
+        }))
+    }
+    (Option.Some(doc), Option.None)
+}
+
+/// Fetches and validates `/v1/packages/{blood_name}/{version}/card.json`.
+pub fn fetch_release_card_cli(
+    registry: str,
+    blood_name: str,
+    version: str,
+) -> (Option<AxCardDocCli>, Option<CliErrorDetail>) needs { RegistryHttp } {
+    if !bloodpool.core.is_valid_semver(version) || has_ctrl_or_nl_cli(version) || version.contains("/") {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "invalid_version",
+            message: "refusing invalid SemVer '${version}' when constructing release card URL",
+            hint: "expected strict SemVer 2.0.0 such as `0.1.0`",
+        }))
+    }
+    let url = "${registry}/v1/packages/${blood_name}/${url_encode_query_cli(version)}/card.json"
+    let resp = try { RegistryHttp.get_json(url, Option.None, 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return (Option.None, Option.Some(CliErrorDetail {
+                code: "registry_unreachable",
+                message: "failed to fetch release card for '${blood_name}@${version}' (${kind}): ${path}",
+                hint: "verify network connectivity and `--registry ${registry}`",
+            }))
+        }
+    }
+    if resp.status == 404u16 {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "version_not_found",
+            message: "release '${blood_name}@${version}' was not found on ${registry}",
+            hint: "inspect available versions with `bloodpool info ${blood_name}`",
+        }))
+    }
+    if resp.status != 200u16 {
+        return (Option.None, Option.Some(parse_server_api_error(resp, "registry_error")))
+    }
+    let decoded: Option<AxCardDocCli> = try {
+        Option.Some(std.json.decode<AxCardDocCli>(resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "invalid_card_json",
+            message: "registry returned malformed release card JSON for '${blood_name}@${version}'",
+            hint: "retry shortly or inspect ${url}",
+        }))
+    }
+    if doc.schema_version != 1u64 {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "unsupported_card_schema",
+            message: "unsupported release card schema_version=${doc.schema_version} for '${blood_name}@${version}'",
+            hint: "upgrade the `bloodpool` CLI",
+        }))
+    }
+    if doc.blood_name != blood_name || doc.version != version {
+        return (Option.None, Option.Some(CliErrorDetail {
+            code: "card_identity_mismatch",
+            message: "release card returned '${doc.blood_name}@${doc.version}' instead of requested '${blood_name}@${version}'",
+            hint: "refusing mismatched release metadata",
+        }))
+    }
+    (Option.Some(doc), Option.None)
+}
+
+/// Executes `bloodpool search [options] [query...]` against `GET ${registry}/v1/search`.
+pub fn run_search(args: SearchCliArgs) -> SearchReport needs { RegistryHttp, std.sys.Stdio } {
+    let reg = args.global.registry.clone()
+    let zc = if args.zero_cap { "1" } else { "0" }
+    let vf = if args.verified { "1" } else { "0" }
+    let url = "${reg}/v1/search?q=${url_encode_query_cli(args.query)}&zero_cap=${zc}&verified=${vf}&limit=${args.limit}&cursor=${args.cursor}"
+    verbose_log(args.global, "GET ${url}")
+    let resp = try { RegistryHttp.get_json(url, Option.None, 30u64)? } catch {
+        std.sys.IoError { kind, path } => {
+            return SearchReport {
+                schema_version: 1u64, ok: false, exit_code: 1u8,
+                error: Option.Some(CliErrorDetail {
+                    code: "registry_unreachable",
+                    message: "failed to reach ${reg}/v1/search (${kind}): ${path}",
+                    hint: "check network connectivity or `--registry` URL",
+                }),
+                registry: reg, query: args.query.clone(), zero_cap: args.zero_cap, verified: args.verified,
+                count: 0u64, has_more: false, next_cursor: Option.None, packages: [],
+            }
+        }
+    }
+    if resp.status != 200u16 {
+        return SearchReport {
+            schema_version: 1u64, ok: false, exit_code: 1u8,
+            error: Option.Some(parse_server_api_error(resp, "search_failed")),
+            registry: reg, query: args.query.clone(), zero_cap: args.zero_cap, verified: args.verified,
+            count: 0u64, has_more: false, next_cursor: Option.None, packages: [],
+        }
+    }
+    let decoded: Option<ServerSearchRespCli> = try {
+        Option.Some(std.json.decode<ServerSearchRespCli>(resp.body.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let Option.Some(doc) = decoded else {
+        return SearchReport {
+            schema_version: 1u64, ok: false, exit_code: 1u8,
+            error: Option.Some(CliErrorDetail {
+                code: "invalid_search_json",
+                message: "registry returned malformed JSON from /v1/search",
+                hint: "retry shortly",
+            }),
+            registry: reg, query: args.query.clone(), zero_cap: args.zero_cap, verified: args.verified,
+            count: 0u64, has_more: false, next_cursor: Option.None, packages: [],
+        }
+    }
+    if !doc.ok || doc.schema_version != 1u64 {
+        return SearchReport {
+            schema_version: 1u64, ok: false, exit_code: 1u8,
+            error: Option.Some(CliErrorDetail {
+                code: "invalid_search_response",
+                message: "registry /v1/search response was missing `ok: true` or had unsupported schema_version=${doc.schema_version}",
+                hint: "verify `--registry ${reg}` points to a compatible Bloodpool v2.0 server",
+            }),
+            registry: reg, query: args.query.clone(), zero_cap: args.zero_cap, verified: args.verified,
+            count: 0u64, has_more: false, next_cursor: Option.None, packages: [],
+        }
+    }
+    // Sanitize & locally rebuild install commands on every search item (NEVER trust remote shell strings or lose custom `--registry`!)
+    let safe_pkgs: Vec<SearchPackageItemCli> = []
+    for raw_p in doc.packages {
+        let p = raw_p.clone()
+        p.install_command = if p.blood_name.len() > 0u64 {
+            format_local_install_cmd(reg, p.blood_name)
+        } else {
+            ""
+        }
+        p.approval_argv = []
+        p.approval_command = ""
+        safe_pkgs.push(p)
+    }
+    SearchReport {
+        schema_version: 1u64,
+        ok: true,
+        exit_code: 0u8,
+        error: Option.None,
+        registry: reg,
+        query: doc.query,
+        zero_cap: doc.zero_cap,
+        verified: doc.verified,
+        count: safe_pkgs.len(),
+        has_more: doc.has_more,
+        next_cursor: doc.next_cursor,
+        packages: safe_pkgs,
+    }
+}
+
+/// Builds a clean local zero-pre-grant `bloodpool add` command preserving non-default `--registry`.
+pub fn format_local_install_cmd(registry: str, spec: str, allow_recent: bool = false) -> str {
+    let argv: Vec<str> = ["bloodpool", "add"]
+    if registry.len() > 0u64 && registry != DEFAULT_REGISTRY_ORIGIN {
+        argv.push("--registry")
+        argv.push(registry.clone())
+    }
+    if allow_recent { argv.push("--allow-recent") }
+    argv.push(spec.clone())
+    bloodpool.core.try_format_argv_posix(argv.view_of()) ?? bloodpool.core.format_argv_posix(argv.view_of())
+}
+
+/// Executes `bloodpool info <pkg>[@ver]` for both official `.Blood` packages and published registry packages.
+pub fn run_info(args: InfoCliArgs) -> InfoReport needs { RegistryHttp, std.sys.Stdio } {
+    let reg = args.global.registry.clone()
+    match args.target_parsed {
+        bloodpool.core.ParsedTarget.OfficialBloodPkg { name } => {
+            InfoReport {
+                schema_version: 1u64,
+                ok: true,
+                exit_code: 0u8,
+                error: Option.None,
+                kind: "official_blood_pkg",
+                registry: reg.clone(),
+                blood_name: name.clone(),
+                requested_version: Option.None,
+                selected_version: "official",
+                url: "${reg}/official/${name}",
+                install_command: format_local_install_cmd(reg, name),
+                index: Option.None,
+                card: Option.None,
+            }
+        }
+        bloodpool.core.ParsedTarget.RegistryPkg { blood_name: raw_bn, version: raw_ver_opt, .. } => {
+            let blood_name = raw_bn.clone()
+            let ver_opt = raw_ver_opt.clone()
+            verbose_log(args.global, "fetching Sparse Index for ${blood_name} from ${reg}")
+            let (idx_opt, idx_err) = fetch_sparse_index_cli(reg, blood_name)
+            let Option.Some(idx) = idx_opt else {
+                return InfoReport {
+                    schema_version: 1u64, ok: false, exit_code: 1u8, error: idx_err,
+                    kind: "registry_pkg", registry: reg, blood_name,
+                    requested_version: ver_opt, selected_version: "", url: "", install_command: "",
+                    index: Option.None, card: Option.None,
+                }
+            }
+            let target_ver = match ver_opt {
+                Option.Some(v) => v.clone()
+                Option.None => match idx.recommended_version {
+                    Option.Some(rv) => rv.clone()
+                    Option.None => match pick_highest_nonyanked_release(idx) {
+                        Option.Some(r) => r.version.clone()
+                        Option.None => idx.latest_version.clone()
+                    }
+                }
+            }
+            if target_ver.len() == 0u64 {
+                return InfoReport {
+                    schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None,
+                    kind: "registry_pkg", registry: reg.clone(), blood_name: blood_name.clone(),
+                    requested_version: ver_opt, selected_version: "",
+                    url: "${reg}/p/${blood_name}",
+                    install_command: format_local_install_cmd(reg, blood_name),
+                    index: Option.Some(idx), card: Option.None,
+                }
+            }
+            verbose_log(args.global, "fetching release card for ${blood_name}@${target_ver}")
+            let (card_opt, card_err) = fetch_release_card_cli(reg, blood_name, target_ver)
+            let Option.Some(raw_card) = card_opt else {
+                return InfoReport {
+                    schema_version: 1u64, ok: false, exit_code: 1u8, error: card_err,
+                    kind: "registry_pkg", registry: reg, blood_name,
+                    requested_version: ver_opt, selected_version: target_ver, url: "", install_command: "",
+                    index: Option.Some(idx), card: Option.None,
+                }
+            }
+            // Rebuild embedded card install/approval commands locally from trusted identity + registry!
+            let install_spec = match ver_opt {
+                Option.Some(v) => "${blood_name}@${v}"
+                Option.None => blood_name.clone()
+            }
+            let install_cmd = format_local_install_cmd(reg, install_spec)
+            let safe_card = raw_card.clone()
+            safe_card.install_command = install_cmd.clone()
+            safe_card.pinned_install_command = if is_valid_lowercase_blake3(safe_card.tree_hash) {
+                let p_argv: Vec<str> = ["bloodpool", "add"]
+                if reg != DEFAULT_REGISTRY_ORIGIN { p_argv.push("--registry"); p_argv.push(reg.clone()) }
+                p_argv.push("--hash")
+                p_argv.push(safe_card.tree_hash.clone())
+                p_argv.push("--")
+                p_argv.push("${blood_name}@${target_ver}")
+                bloodpool.core.try_format_argv_posix(p_argv.view_of()) ?? bloodpool.core.format_argv_posix(p_argv.view_of())
+            } else {
+                ""
+            }
+            safe_card.approval_argv = []
+            safe_card.approval_command = ""
+            let page_url = match ver_opt {
+                Option.Some(v) => "${reg}/p/${blood_name}/${url_encode_query_cli(v)}"
+                Option.None => "${reg}/p/${blood_name}"
+            }
+            InfoReport {
+                schema_version: 1u64,
+                ok: true,
+                exit_code: 0u8,
+                error: Option.None,
+                kind: "registry_pkg",
+                registry: reg,
+                blood_name,
+                requested_version: ver_opt,
+                selected_version: target_ver,
+                url: page_url,
+                install_command: install_cmd,
+                index: Option.Some(idx),
+                card: Option.Some(safe_card),
+            }
+        }
+        _ => {
+            InfoReport {
+                schema_version: 1u64, ok: false, exit_code: 2u8,
+                error: Option.Some(CliErrorDetail {
+                    code: "unsupported_target",
+                    message: "`bloodpool info` requires a published `<scope>.<pkg>[@ver]` or official `.Blood` package",
+                    hint: "e.g. `bloodpool info bluet.fletcher4` or `bloodpool info csv`",
+                }),
+                kind: "unknown", registry: reg, blood_name: args.spec.clone(),
+                requested_version: Option.None, selected_version: "", url: "", install_command: "",
+                index: Option.None, card: Option.None,
+            }
+        }
+    }
+}
+
+/// Executes `bloodpool publish status [<scope>.<pkg>@<ver>]` (defaults to `./package.blood` when omitted).
+pub fn run_publish_status(args: PublishStatusCliArgs) -> PublishStatusReport needs { RegistryHttp, std.sys.Fs, std.sys.Stdio } {
+    let reg = args.global.registry.clone()
+    let blood_name = ""
+    let version = ""
+    match args.spec {
+        Option.Some(raw) => {
+            let reg_hosts: [str; 2] = [extract_authority_from_origin(reg), "bloodpool.io"]
+            match bloodpool.core.parse_target(raw, reg_hosts) {
+                bloodpool.core.ParsedTarget.RegistryPkg { blood_name: bn, version: Option.Some(v), .. } => {
+                    blood_name = bn
+                    version = v
+                }
+                _ => {
+                    return PublishStatusReport {
+                        schema_version: 1u64, ok: false, exit_code: 2u8,
+                        error: Option.Some(CliErrorDetail {
+                            code: "invalid_target",
+                            message: "`bloodpool publish status` requires `<scope>.<pkg>@<ver>`",
+                            hint: "e.g. `bloodpool publish status bluet.fletcher4@0.1.0`",
+                        }),
+                        registry: reg, blood_name: "", version: "", yanked: false,
+                        selected_blood_version: "", verification_state: "",
+                        verified_arches: [], failed_arches: [], pending_arches: [], error_arches: [],
+                        test_state: "", lint_warnings: -1i64, proved_count: 0i64, checked_count: 0i64,
+                        cooldown_until_epoch: 0i64, cooldown_until_utc: "", url: "", card_url: "", hint: "",
+                    }
+                }
+            }
+        }
+        Option.None => {
+            let mtxt_opt = read_text_opt("package.blood")
+            let Option.Some(mtxt) = mtxt_opt else {
+                return PublishStatusReport {
+                    schema_version: 1u64, ok: false, exit_code: 1u8,
+                    error: Option.Some(CliErrorDetail {
+                        code: "no_project_manifest",
+                        message: "no package.blood found in current directory",
+                        hint: "run inside a package directory or pass `<scope>.<pkg>@<ver>` explicitly",
+                    }),
+                    registry: reg, blood_name: "", version: "", yanked: false,
+                    selected_blood_version: "", verification_state: "",
+                    verified_arches: [], failed_arches: [], pending_arches: [], error_arches: [],
+                    test_state: "", lint_warnings: -1i64, proved_count: 0i64, checked_count: 0i64,
+                    cooldown_until_epoch: 0i64, cooldown_until_utc: "", url: "", card_url: "", hint: "",
+                }
+            }
+            let pinfo = bloodpool.core.parse_package_manifest(mtxt)
+            if !(bloodpool.core.validate_package_name(pinfo.name) is .ValidTwoSegment { .. }) || !bloodpool.core.is_valid_semver(pinfo.version) {
+                return PublishStatusReport {
+                    schema_version: 1u64, ok: false, exit_code: 1u8,
+                    error: Option.Some(CliErrorDetail {
+                        code: "invalid_manifest_identity",
+                        message: "./package.blood declares name='${pinfo.name}' version='${pinfo.version}' (expected canonical `<scope>.<pkg>` + strict SemVer)",
+                        hint: "pass `<scope>.<pkg>@<ver>` explicitly or fix `./package.blood`",
+                    }),
+                    registry: reg, blood_name: pinfo.name, version: pinfo.version, yanked: false,
+                    selected_blood_version: "", verification_state: "",
+                    verified_arches: [], failed_arches: [], pending_arches: [], error_arches: [],
+                    test_state: "", lint_warnings: -1i64, proved_count: 0i64, checked_count: 0i64,
+                    cooldown_until_epoch: 0i64, cooldown_until_utc: "", url: "", card_url: "", hint: "",
+                }
+            }
+            blood_name = pinfo.name
+            version = pinfo.version
+        }
+    }
+
+    verbose_log(args.global, "checking publish status for ${blood_name}@${version} on ${reg}")
+    let (card_opt, card_err) = fetch_release_card_cli(reg, blood_name, version)
+    let Option.Some(card) = card_opt else {
+        return PublishStatusReport {
+            schema_version: 1u64, ok: false, exit_code: 1u8, error: card_err,
+            registry: reg, blood_name, version, yanked: false,
+            selected_blood_version: "", verification_state: "",
+            verified_arches: [], failed_arches: [], pending_arches: [], error_arches: [],
+            test_state: "", lint_warnings: -1i64, proved_count: 0i64, checked_count: 0i64,
+            cooldown_until_epoch: 0i64, cooldown_until_utc: "", url: "", card_url: "", hint: "",
+        }
+    }
+    let self_test_cmd = format_local_install_cmd(reg, "${blood_name}@${version}", true)
+    let hint_msg = if card.yanked {
+        "release has been yanked and will not be installed"
+    } else if card.verification_state == "multi_arch_passed" {
+        "verified across all target architectures; test locally via `${self_test_cmd}`"
+    } else if card.verification_state == "partial_passed" {
+        "passed on ${card.verified_arches.len()} architecture(s) with ${card.pending_arches.len()} still pending; test locally via `${self_test_cmd}`"
+    } else if card.verification_state == "pending" {
+        "verification is still running on ${card.pending_arches.len()} architecture(s); re-run `bloodpool publish status ${blood_name}@${version}` shortly"
+    } else if card.verification_state == "mixed" {
+        "mixed verification results: failed on ${std.text.join(card.failed_arches, ", ")} while passing on ${std.text.join(card.verified_arches, ", ")}; inspect `${reg}/p/${blood_name}/${version}`"
+    } else if card.verification_state == "failed" {
+        "verification failed on one or more architectures; inspect `${reg}/p/${blood_name}/${version}` and run `bloodpool publish check .`"
+    } else {
+        "runner reported an infrastructure error; the background reconciler will retry automatically"
+    }
+    PublishStatusReport {
+        schema_version: 1u64,
+        ok: true,
+        exit_code: 0u8,
+        error: Option.None,
+        registry: reg.clone(),
+        blood_name: card.blood_name.clone(),
+        version: card.version.clone(),
+        yanked: card.yanked,
+        selected_blood_version: card.selected_blood_version,
+        verification_state: card.verification_state,
+        verified_arches: card.verified_arches,
+        failed_arches: card.failed_arches,
+        pending_arches: card.pending_arches,
+        error_arches: card.error_arches,
+        test_state: card.test_state,
+        lint_warnings: card.lint_warnings,
+        proved_count: card.proved_count,
+        checked_count: card.checked_count,
+        cooldown_until_epoch: card.cooldown_until_epoch,
+        cooldown_until_utc: card.cooldown_until_utc,
+        url: "${reg}/p/${card.blood_name}/${card.version}",
+        card_url: "${reg}/v1/packages/${card.blood_name}/${card.version}/card.json",
+        hint: hint_msg,
+    }
+}

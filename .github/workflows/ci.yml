@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Bloodpool CLI (Blood v0.0.28)
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_TOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install toolchain deps
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood v0.0.28 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          BLOOD_DIR="${RUNNER_TEMP}/blood"
+          DL_DIR="${RUNNER_TEMP}/blood-dl"
+          mkdir -p "${BLOOD_DIR}" "${DL_DIR}"
+          cd "${DL_DIR}"
+          TARBALL="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 -O "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/SHA256SUMS.txt"
+          curl -fsSL --proto '=https' --tlsv1.2 -O "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${TARBALL}"
+          grep "  ${TARBALL}$" SHA256SUMS.txt | sha256sum -c -
+          tar -xzf "${TARBALL}" -C "${BLOOD_DIR}"
+          echo "BLOOD_STD_STORE=${BLOOD_DIR}/std-store" >> "${GITHUB_ENV}"
+          echo "${BLOOD_DIR}" >> "${GITHUB_PATH}"
+
+      - name: Check, test, lint, and verify installer
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check --all-errors
+          blood test
+          blood lint
+          sh -n scripts/install.sh
+          ./scripts/install.sh --dry-run

@@ -1,0 +1,1058 @@
+namespace bloodpool.cli
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CheckPublishReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: Option<CliErrorDetail>
+    pub target: str
+    pub package_name: str
+    pub version: str
+    pub legacy_single_name: bool
+    pub tree_hash: str
+    pub commit: str
+    pub external_checked: bool
+    pub external_check_ok: bool
+    pub tests_run: bool
+    pub tests_ok: bool
+    /// Tri-state test outcome: `"skipped"`, `"passed"`, `"no_tests"`, or `"failed"`.
+    pub test_state: str
+    pub security: bloodpool.core.SecurityProfile
+    pub findings: Vec<bloodpool.core.Finding>
+}
+
+priv fn exit_code_of(exit: std.sys.Exit) -> u8 {
+    match exit {
+        std.sys.Exit.Code { code } => code
+        std.sys.Exit.Signal { number } => 128u8 + number
+        std.sys.Exit.Unknown => 1u8
+    }
+}
+
+/// Extracts the primary error detail from `findings` for uniform §1.2.1 JSON `error` envelopes.
+priv fn first_error_detail(findings: [bloodpool.core.Finding], fallback_code: str, fallback_msg: str) -> Option<CliErrorDetail> {
+    for f in findings {
+        if f.severity == "error" {
+            return Option.Some(CliErrorDetail {
+                code: f.code.clone(),
+                message: f.message.clone(),
+                hint: f.hint.clone(),
+            })
+        }
+    }
+    if fallback_code.len() > 0u64 {
+        Option.Some(CliErrorDetail { code: fallback_code.clone(), message: fallback_msg.clone(), hint: "" })
+    } else {
+        Option.None
+    }
+}
+
+/// Emits sanitized verbose execution diagnostics on stderr when `--verbose` is active (and not `--quiet`).
+priv fn verbose_log(global: GlobalCliOpts, msg: str) needs { std.sys.Stdio } {
+    if global.verbose && !global.quiet {
+        std.sys.Stdio.eprintln("[verbose] ${sanitize_terminal_line(msg)}")
+    }
+}
+
+/// Byte-level substring match at `at` that NEVER slices `haystack` on UTF-8 codepoint boundaries.
+pub fn bytes_match_at_cli(haystack: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > haystack.len() { return false }
+    for k in 0u64..needle.len() {
+        if haystack.byte(at + k) != needle.byte(k) { return false }
+    }
+    true
+}
+
+/// Strips ASCII C0/DEL (`0x00..0x1F`, `0x7F`) AND UTF-8 C1 (`U+0080..=U+009F`, bytes `0xC2 0x80..0x9F`)
+/// control sequences (including ANSI ESC `\x1b` and 8-bit CSI `U+009B`) from single-line untrusted strings.
+pub fn sanitize_terminal_line(s: str) -> str {
+    let out: Vec<u8> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 0xc2u8 && i + 1u64 < n {
+            let b2 = s.byte(i + 1u64)
+            if b2 >= 0x80u8 && b2 <= 0x9fu8 {
+                out.push(' ')
+                i += 2u64
+                continue
+            }
+        }
+        if b < 32u8 || b == 127u8 {
+            out.push(' ')
+        } else {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Strips dangerous terminal control sequences (ESC, CR, C0/DEL, and UTF-8 C1 `U+0080..=U+009F`)
+/// while preserving `\n` and `\t` for multiline diagnostic blocks printed in human mode.
+pub fn sanitize_terminal_multiline(s: str) -> str {
+    let out: Vec<u8> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 0xc2u8 && i + 1u64 < n {
+            let b2 = s.byte(i + 1u64)
+            if b2 >= 0x80u8 && b2 <= 0x9fu8 {
+                i += 2u64
+                continue
+            }
+        }
+        if b == '\n' || b == '\t' || (b >= 32u8 && b != 127u8) {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Strict subprocess environment variable allowlist: passes ONLY safe toolchain, locale, proxy,
+/// and terminal variables to `blood`/`git` subprocesses — explicitly excluding secrets such as
+/// `GITHUB_TOKEN`, `AWS_*`, `DATABASE_URL`, `SSH_AUTH_SOCK`, and `BLOODPOOL_*`!
+pub fn is_allowed_cli_env_key(k: str) -> bool {
+    let allowed: [str; 31] = [
+        "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP",
+        "XDG_CACHE_HOME", "SDKROOT", "DEVELOPER_DIR", "SYSTEMROOT",
+        "LANG", "LC_ALL", "LC_CTYPE", "TERM", "NO_COLOR", "CLICOLOR",
+        "BLOOD_BIN", "BLOOD_STD_STORE", "BLOOD_TOOLCHAIN", "BLOOD_PKG_CACHE", "BLOOD_HOME",
+        "RUST_BACKTRACE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    ]
+    for a in allowed {
+        if a == k { return true }
+    }
+    false
+}
+
+priv fn child_env_allowlisted(extra_keys: [str], extra_vals: [str]) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let raw = std.sys.Env.vars_bytes()
+    for entry in raw {
+        let k = std.text.from_utf8_lossy(entry.key.view_of())
+        if !is_allowed_cli_env_key(k) { continue }
+        let overridden = for ek in extra_keys {
+            if ek == k { break true }
+        } else { false }
+        if !overridden {
+            let v = std.text.from_utf8_lossy(entry.value.view_of())
+            out.push("${k}=${v}")
+        }
+    }
+    let count = extra_keys.len()
+    for i in 0u64..count {
+        out.push("${extra_keys[i]}=${extra_vals[i]}")
+    }
+    out
+}
+
+priv fn git_env_allowlisted() -> Vec<str> needs { std.sys.Env } {
+    let ks: [str; 1] = ["GIT_TERMINAL_PROMPT"]
+    let vs: [str; 1] = ["0"]
+    child_env_allowlisted(ks, vs)
+}
+
+/// Isolated git env for local snapshot commits/tags so user `~/.gitconfig` settings such as
+/// `commit.gpgsign=true` or `tag.gpgsign=true` never break local `publish check` snapshots!
+priv fn snapshot_git_env_allowlisted() -> Vec<str> needs { std.sys.Env } {
+    let ks: [str; 3] = ["GIT_TERMINAL_PROMPT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]
+    let vs: [str; 3] = ["0", "/dev/null", "1"]
+    child_env_allowlisted(ks, vs)
+}
+
+priv fn has_exact_ws_token(line: str, wanted: str) -> bool {
+    for tok in line.split(" ") {
+        if tok.trim() == wanted { return true }
+    }
+    false
+}
+
+/// Detects Blood v0.0.26 exact zero-test receipt (`exit 2`, `"refused : no matching tests"`,
+/// and exact whitespace tokens `picked=0 executed=0 passed=0 failed=0 refused=1`) — never
+/// substring-matching `refused=10`!
+pub fn is_zero_tests_output(code: u8, stdout_txt: str, stderr_txt: str) -> bool {
+    if code != 2u8 { return false }
+    let combined = "${stdout_txt}\n${stderr_txt}"
+    let lines: Vec<str> = []
+    for raw in combined.split("\n") {
+        let t = raw.trim()
+        if t.len() > 0u64 { lines.push(t) }
+    }
+    if lines.len() < 2u64 { return false }
+    let last = lines[lines.len() - 1u64]
+    let prev = lines[lines.len() - 2u64]
+    prev == "refused : no matching tests"
+        && has_exact_ws_token(last, "picked=0")
+        && has_exact_ws_token(last, "executed=0")
+        && has_exact_ws_token(last, "passed=0")
+        && has_exact_ws_token(last, "failed=0")
+        && has_exact_ws_token(last, "refused=1")
+}
+
+priv fn run_cmd(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    timeout_secs: u64,
+) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: env.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_secs * 1_000_000_000u64,
+    }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn path_join(base: str, leaf: str) -> str {
+    if base.len() == 0u64 { return leaf.clone() }
+    if leaf.len() == 0u64 { return base.clone() }
+    if base.ends_with("/") { "${base}${leaf}" } else { "${base}/${leaf}" }
+}
+
+priv fn path_parent(p: str) -> str {
+    let last: Option<u64> = Option.None
+    for i in 0u64..p.len() {
+        if p.byte(i) == '/' { last = Option.Some(i) }
+    }
+    match last {
+        Option.Some(0u64) => "/"
+        Option.Some(idx) => p[0u64..idx].clone()
+        Option.None => ""
+    }
+}
+
+/// Returns true only when `path` is a regular file (NOT a symlink, directory, or device) with size > 0!
+priv fn is_nonempty_regular_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        (st.kind is std.sys.FileKind.File) && st.len > 0u64
+    } catch {
+        std.sys.IoError { kind, path: err_p } => {
+            if kind is std.sys.IoKind.NotFound { return false }
+            fail std.sys.IoError { kind, path: err_p }
+        }
+    }
+}
+
+priv fn has_license_in(dir: str) -> bool needs { std.sys.Fs } {
+    let names: [str; 8] = [
+        "LICENSE", "LICENSE.md", "LICENSE.txt",
+        "LICENSE-MIT", "LICENSE-APACHE",
+        "COPYING", "COPYING.md", "UNLICENSE",
+    ]
+    for nm in names {
+        let p = path_join(dir, nm)
+        let ok = try { is_nonempty_regular_file(p)? } catch { std.sys.IoError { .. } => false }
+        if ok { return true }
+    }
+    false
+}
+
+/// Locates the repository/workspace boundary above `resolved_pkg`:
+/// - Prefers the nearest `.git` root (continuing past any nested `workspace.blood` up to `.git` or `resolved_bound`)
+/// - Falls back to the nearest `workspace.blood` root if no `.git` exists
+/// - Falls back to `resolved_bound` (if explicitly provided, e.g. cloned checkout root)
+/// - If NONE exist (e.g. standalone unpacked tarball with no `.git` or `workspace.blood`), returns
+///   `resolved_pkg` itself so LICENSE detection NEVER escapes into unrelated parent directories!
+priv fn find_license_boundary(resolved_pkg: str, resolved_bound: str) -> str needs { std.sys.Fs } {
+    let ws_fallback = ""
+    let cur = resolved_pkg.clone()
+    for _ in 0u64..64u64 {
+        if cur.len() == 0u64 { break }
+        let git_probe: (bool, bool) = try {
+            (std.sys.Fs.exists(path_join(cur, ".git"))?, true)
+        } catch {
+            std.sys.IoError { .. } => (false, false)
+        }
+        if !git_probe.1 { break }
+        if git_probe.0 { return cur }
+
+        if ws_fallback.len() == 0u64 {
+            let ws_probe: (bool, bool) = try {
+                (is_regular_package_marker(path_join(cur, "workspace.blood"))?, true)
+            } catch {
+                std.sys.IoError { .. } => (false, false)
+            }
+            if !ws_probe.1 { break }
+            if ws_probe.0 { ws_fallback = cur.clone() }
+        }
+
+        if resolved_bound.len() > 0u64 && cur == resolved_bound {
+            return resolved_bound.clone()
+        }
+        let parent = path_parent(cur)
+        if parent.len() == 0u64 || parent == cur { break }
+        if resolved_bound.len() > 0u64 && !path_within_root(parent, resolved_bound) { break }
+        cur = parent
+    }
+    if ws_fallback.len() > 0u64 { return ws_fallback }
+    if resolved_bound.len() > 0u64 { return resolved_bound.clone() }
+    resolved_pkg.clone()
+}
+
+/// Checks for a non-empty regular LICENSE file from `pkg_dir` up to the repository/workspace root
+/// (continuing past nested `workspace.blood` to `.git`, and strictly staying inside `pkg_dir` when
+/// no `.git`, `workspace.blood`, or explicit `boundary_root` exists!).
+pub fn has_license_up_to_repo_root(pkg_dir: str, boundary_root: str) -> bool needs { std.sys.Fs } {
+    let resolved_pkg = try { std.sys.Fs.resolve(pkg_dir)? } catch { std.sys.IoError { .. } => pkg_dir.clone() }
+    let resolved_bound = if boundary_root.len() > 0u64 {
+        try { std.sys.Fs.resolve(boundary_root)? } catch { std.sys.IoError { .. } => boundary_root.clone() }
+    } else {
+        ""
+    }
+    let stop_at = find_license_boundary(resolved_pkg, resolved_bound)
+    let cur = resolved_pkg
+    for _ in 0u64..64u64 {
+        if cur.len() == 0u64 { break }
+        if has_license_in(cur) { return true }
+        if cur == stop_at { break }
+        let parent = path_parent(cur)
+        if parent.len() == 0u64 || parent == cur { break }
+        if !path_within_root(parent, stop_at) { break }
+        cur = parent
+    }
+    false
+}
+
+/// Validates a confined relative subpath (no leading `/`, no `\`, no `..`, no control chars).
+priv fn is_confined_rel_subpath(rel: str) -> bool {
+    if rel == "." || rel == "./" { return true }
+    if rel.len() == 0u64 || rel.starts_with("/") || rel.contains("\\") { return false }
+    for i in 0u64..rel.len() {
+        let b = rel.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    let trimmed = if rel.ends_with("/") { rel[0u64..(rel.len() - 1u64)].clone() } else { rel.clone() }
+    if trimmed.len() == 0u64 { return false }
+    for seg in trimmed.split("/") {
+        if seg == ".." || seg == "" { return false }
+    }
+    true
+}
+
+/// Cross-platform root containment check using `std.path.relative_in` (handles both POSIX `/`
+/// and Windows `C:\...` backslash paths and differing drive letters cleanly).
+pub fn path_within_root_in(flavor: std.path.PathFlavor, resolved_path: str, resolved_root: str) -> bool {
+    let rel = std.path.relative_in(flavor, resolved_root, resolved_path)
+    if rel.len() == 0u64 || std.path.is_abs_in(flavor, rel) {
+        return false
+    }
+    if rel == "." { return true }
+    if rel == ".." || rel.starts_with("../") || rel.starts_with("..\\") {
+        return false
+    }
+    true
+}
+
+priv fn path_within_root(resolved_path: str, resolved_root: str) -> bool {
+    path_within_root_in(std.path.host_flavor(), resolved_path, resolved_root)
+}
+
+/// Returns true only when `path` exists as a regular file (never a symlink or directory;
+/// Blood's `std.sys.Fs.stat` reports `FileKind.Symlink` without following symlinks!),
+/// failing closed on unexpected I/O errors other than `NotFound`.
+priv fn is_regular_package_marker(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { kind, path: err_p } => {
+            if kind is std.sys.IoKind.NotFound { return false }
+            fail std.sys.IoError { kind, path: err_p }
+        }
+    }
+}
+
+/// Collects library `.blood` sources matching Blood's compiler traversal:
+/// skips dot-prefixed entries everywhere, excludes `target` and `bench` ONLY at `pkg_root`
+/// (NEVER skipping `src/target`, `src/bench`, or `src/node_modules`!), skips `workspace.blood`
+/// only at `pkg_root`, and confines all resolved entries strictly within `pkg_root`.
+priv fn collect_library_sources(
+    dir: str,
+    pkg_root: str,
+    depth: u64,
+    mut out: Vec<str>,
+    mut scan_errors: Vec<bloodpool.core.Finding>,
+) needs { std.sys.Fs } {
+    if depth > 16u64 {
+        scan_errors.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "source_depth_exceeded",
+            message: "source tree under '${dir}' exceeded maximum scan depth (16)",
+            hint: "flatten deeply nested source directories so all source files can be audited",
+        })
+        return
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, path } => {
+            scan_errors.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "unreadable_source_dir",
+                message: "cannot read source directory '${path}': ${kind}",
+                hint: "ensure `Package.src` points to an existing, readable directory",
+            })
+            return
+        }
+    }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        if dir == pkg_root && (e.name == "target" || e.name == "bench") { continue }
+        let full = path_join(dir, e.name)
+        match e.kind {
+            std.sys.FileKind.Dir => {
+                let sub_manifest = path_join(full, "package.blood")
+                let is_sub_pkg = try { is_regular_package_marker(sub_manifest)? } catch {
+                    std.sys.IoError { kind, path } => {
+                        scan_errors.push(bloodpool.core.Finding {
+                            severity: "error",
+                            code: "unreadable_package_boundary",
+                            message: "cannot inspect '${path}': ${kind}",
+                            hint: "fix permissions so Bloodpool can verify package boundaries",
+                        })
+                        continue
+                    }
+                }
+                if !is_sub_pkg {
+                    let resolved_sub = try { std.sys.Fs.resolve(full)? } catch {
+                        std.sys.IoError { kind, path } => {
+                            scan_errors.push(bloodpool.core.Finding {
+                                severity: "error",
+                                code: "unreadable_source_dir",
+                                message: "cannot resolve '${path}': ${kind}",
+                                hint: "fix permissions or broken symlinks in source tree",
+                            })
+                            continue
+                        }
+                    }
+                    if !path_within_root(resolved_sub, pkg_root) {
+                        scan_errors.push(bloodpool.core.Finding {
+                            severity: "error",
+                            code: "source_escapes_package",
+                            message: "source directory '${full}' resolves outside package root",
+                            hint: "remove symlinks escaping the package directory",
+                        })
+                        continue
+                    }
+                    collect_library_sources(resolved_sub, pkg_root, depth + 1u64, mut out, mut scan_errors)
+                }
+            }
+            std.sys.FileKind.File => {
+                let is_root_ws = dir == pkg_root && e.name == "workspace.blood"
+                if e.name.ends_with(".blood")
+                    && e.name != "package.blood"
+                    && !is_root_ws
+                    && !bloodpool.core.is_test_source_filename(e.name)
+                {
+                    let resolved_file = try { std.sys.Fs.resolve(full)? } catch {
+                        std.sys.IoError { kind, path } => {
+                            scan_errors.push(bloodpool.core.Finding {
+                                severity: "error",
+                                code: "unreadable_source_file",
+                                message: "cannot resolve source file '${path}': ${kind}",
+                                hint: "ensure all `.blood` source files are readable",
+                            })
+                            continue
+                        }
+                    }
+                    if !path_within_root(resolved_file, pkg_root) {
+                        scan_errors.push(bloodpool.core.Finding {
+                            severity: "error",
+                            code: "source_escapes_package",
+                            message: "source file '${full}' resolves outside package root",
+                            hint: "remove symlinks escaping the package directory",
+                        })
+                        continue
+                    }
+                    let txt = try { std.sys.Fs.read_text(resolved_file)? } catch {
+                        std.sys.IoError { kind, path } => {
+                            scan_errors.push(bloodpool.core.Finding {
+                                severity: "error",
+                                code: "unreadable_source_file",
+                                message: "cannot read source file '${path}': ${kind}",
+                                hint: "ensure all `.blood` source files are readable",
+                            })
+                            continue
+                        }
+                        std.Malformed { .. } => {
+                            scan_errors.push(bloodpool.core.Finding {
+                                severity: "error",
+                                code: "invalid_utf8_source",
+                                message: "source file '${full}' is not valid UTF-8",
+                                hint: "save all `.blood` source files as valid UTF-8",
+                            })
+                            continue
+                        }
+                    }
+                    out.push(txt)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn copy_tree_for_snapshot(
+    src_dir: str,
+    src_root: str,
+    dst_dir: str,
+    depth: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 24u64 {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 40i32 }, path: src_dir.clone() }
+    }
+    std.sys.Fs.make_dir_all(dst_dir)?
+    let entries = std.sys.Fs.list(src_dir)?
+    for e in entries {
+        // Preserve `.gitignore` so `git add -A` in the snapshot respects ignore rules (never staging ignored secrets!).
+        if e.name.starts_with(".") && e.name != ".gitignore" { continue }
+        if src_dir == src_root && e.name == "target" { continue }
+        let sp = path_join(src_dir, e.name)
+        let dp = path_join(dst_dir, e.name)
+        match e.kind {
+            std.sys.FileKind.Dir => copy_tree_for_snapshot(sp, src_root, dp, depth + 1u64)?
+            std.sys.FileKind.File => {
+                let bytes = std.sys.Fs.read(sp)?
+                std.sys.Fs.write(dp, bytes)?
+            }
+            _ => ()
+        }
+    }
+}
+
+/// UTF-8-boundary-safe truncation using `str.floor_char_boundary` — guaranteed never to trap on
+/// multi-byte CJK/Unicode diagnostics!
+pub fn trim_snippet(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let cut = s.floor_char_boundary(max_len)
+    "${s[0u64..cut]}..."
+}
+
+priv fn first_nonempty_output(o: std.sys.Output) -> str {
+    if o.stderr.len() > 0u64 { trim_snippet(o.stderr, 600u64) } else { trim_snippet(o.stdout, 600u64) }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => Option.None
+        std.Malformed { .. } => Option.None
+    }
+}
+
+priv fn remove_tree_best_effort(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        std.sys.IoError { kind, path: p } => {
+            std.sys.Stdio.eprintln("warning: failed to clean scratch dir ${p}: ${kind}")
+        }
+    }
+}
+
+priv fn make_scratch_dir_named(prefix: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let clean_base = if base.ends_with("/") && base.len() > 1u64 {
+        base[0u64..(base.len() - 1u64)].clone()
+    } else {
+        base
+    }
+    let pid = std.sys.Process.pid()
+    // Atomically allocate a fresh 0700 directory without ever deleting a pre-existing path in shared /tmp!
+    for attempt in 0u64..64u64 {
+        let dir = "${clean_base}/bloodpool-${prefix}-${pid}-${attempt}"
+        let created = try {
+            std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is std.sys.IoKind.Exists {
+                    false
+                } else {
+                    fail std.sys.IoError { kind, path }
+                }
+            }
+        }
+        if created { return dir }
+    }
+    fail std.sys.IoError { kind: std.sys.IoKind.Exists, path: "${clean_base}/bloodpool-${prefix}-${pid}" }
+}
+
+/// Fetches an exact Git tag (`refs/tags/<tag>`) or full commit SHA into `repo_dir` without ever
+/// letting a same-named branch shadow a tag!
+priv fn fetch_pinned_git_ref(
+    repo_dir: str,
+    url: str,
+    ref_val: str,
+    is_sha: bool,
+    git_env: Option<Vec<str>>,
+) -> std.sys.Output needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(repo_dir)?
+    let _ = run_cmd("git", ["init", "-q"], repo_dir, git_env, 30u64)?
+    let refspec = if is_sha { ref_val.clone() } else { "refs/tags/${ref_val}" }
+    let f_out = run_cmd("git", ["fetch", "--depth", "1", "--", url.clone(), refspec], repo_dir, git_env, 120u64)?
+    if exit_code_of(f_out.status) == 0u8 {
+        run_cmd("git", ["checkout", "-q", "FETCH_HEAD"], repo_dir, git_env, 30u64)?
+    } else {
+        f_out
+    }
+}
+
+priv fn failed_check_report(target: str, findings: Vec<bloodpool.core.Finding>) -> CheckPublishReport {
+    let err = first_error_detail(findings.view_of(), "publish_check_failed", "publish check failed")
+    CheckPublishReport {
+        schema_version: 1u64, ok: false, exit_code: 1u8, error: err,
+        target: target.clone(), package_name: "", version: "", legacy_single_name: false,
+        tree_hash: "", commit: "", external_checked: false, external_check_ok: false,
+        tests_run: false, tests_ok: false, test_state: "skipped",
+        security: bloodpool.core.SecurityProfile { zero_cap: false, zero_unsafe: false, zero_ffi: false, declared_caps: [] },
+        findings: findings.clone(),
+    }
+}
+
+/// Runs `bloodpool publish check` end-to-end: static manifest/source preflight plus
+/// isolated external-consumer fetch & `blood check` (and optional `blood test`).
+pub fn run_check_publish(args: CheckPublishArgs) -> CheckPublishReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let blood_bin = std.sys.Env.var("BLOOD_BIN") ?? "blood"
+    let scratch = make_scratch_dir_named("cp")?
+    defer remove_tree_best_effort(scratch)
+
+    let findings: Vec<bloodpool.core.Finding> = []
+    let inspect_root = ""
+    let inspect_pkg_dir = ""
+    let remote_url = ""
+    let remote_ref = ""
+    let remote_is_sha = false
+    let is_remote = false
+    let git_env = Option.Some(git_env_allowlisted())
+
+    // Step 1: Locate or shallow-fetch the package tree using universal `args.target_parsed`
+    match args.target_parsed {
+        bloodpool.core.ParsedTarget.RemoteVcs { url, ref_name, .. } => {
+            is_remote = true
+            remote_url = url.clone()
+            remote_ref = if args.tag.len() > 0u64 { args.tag.clone() } else { ref_name.clone() }
+            remote_is_sha = is_commit_sha(remote_ref)
+            if remote_ref.len() == 0u64 {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "missing_ref",
+                    message: "remote target '${args.target}' has no pinned tag or commit SHA",
+                    hint: "append `@v0.1.0` or pass `--tag v0.1.0`",
+                })
+                return failed_check_report(args.target, findings)
+            }
+            verbose_log(args.global, "fetching pinned ref '${remote_ref}' from ${remote_url}")
+            let repo_dir = path_join(scratch, "repo")
+            let clone_out = fetch_pinned_git_ref(repo_dir, remote_url, remote_ref, remote_is_sha, git_env)?
+            if exit_code_of(clone_out.status) != 0u8 {
+                let detail = first_nonempty_output(clone_out)
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "git_clone_failed",
+                    message: "failed to fetch '${remote_url}' at '${remote_ref}': ${detail}",
+                    hint: "verify the repository URL and exact tag/commit exist and are publicly readable",
+                })
+                return failed_check_report(args.target, findings)
+            }
+            inspect_root = std.sys.Fs.resolve(repo_dir)?
+            inspect_pkg_dir = if args.subpath.len() > 0u64 { path_join(inspect_root, args.subpath) } else { inspect_root.clone() }
+        }
+        bloodpool.core.ParsedTarget.LocalPath { path } => {
+            let resolved = std.sys.Fs.resolve(path)?
+            inspect_root = resolved.clone()
+            inspect_pkg_dir = if args.subpath.len() > 0u64 { path_join(resolved, args.subpath) } else { resolved }
+        }
+        _ => {
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "unsupported_target",
+                message: "`bloodpool publish check` requires a local path (`./...`) or remote VCS spec",
+                hint: "pass `.` or `github:owner/repo@tag`",
+            })
+            return failed_check_report(args.target, findings)
+        }
+    }
+
+    // Confine resolved `--path` strictly within `inspect_root` BEFORE reading any manifest/LICENSE/sources!
+    let resolved_pkg_dir = std.sys.Fs.resolve(inspect_pkg_dir)?
+    if !path_within_root(resolved_pkg_dir, inspect_root) {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "subpath_escapes_root",
+            message: "resolved package directory '${resolved_pkg_dir}' escapes target root '${inspect_root}'",
+            hint: "do not symlink `--path` outside the repository/package root",
+        })
+        return failed_check_report(args.target, findings)
+    }
+    inspect_pkg_dir = resolved_pkg_dir
+    verbose_log(args.global, "inspecting package dir: ${inspect_pkg_dir}")
+
+    // Step 2: Read package.blood (must be a confined regular file, NEVER a symlink!)
+    let manifest_raw = path_join(inspect_pkg_dir, "package.blood")
+    let manifest_exists = std.sys.Fs.exists(manifest_raw)?
+    if !manifest_exists {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "missing_manifest",
+            message: "no package.blood found at '${manifest_raw}'",
+            hint: "pass the package directory or `--path <subpath>` for monorepo packages",
+        })
+        return failed_check_report(args.target, findings)
+    }
+    let manifest_is_reg = try { is_regular_package_marker(manifest_raw)? } catch { std.sys.IoError { .. } => false }
+    let manifest_path = std.sys.Fs.resolve(manifest_raw)?
+    if !manifest_is_reg || !path_within_root(manifest_path, inspect_pkg_dir) {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "manifest_escapes_package",
+            message: "manifest '${manifest_raw}' must be a regular file confined inside '${inspect_pkg_dir}'",
+            hint: "replace symlinked package.blood with a regular file inside the package directory",
+        })
+        return failed_check_report(args.target, findings)
+    }
+
+    let manifest_text = try { std.sys.Fs.read_text(manifest_path)? } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        std.Malformed { .. } => {
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "invalid_utf8_manifest",
+                message: "package.blood is not valid UTF-8",
+                hint: "save package.blood as UTF-8",
+            })
+            return failed_check_report(args.target, findings)
+        }
+    }
+
+    let license_boundary = if is_remote { inspect_root.clone() } else { "" }
+    let has_license = has_license_up_to_repo_root(inspect_pkg_dir, license_boundary)
+
+    let has_bench = try { std.sys.Fs.exists(path_join(inspect_root, "bench"))? } catch { std.sys.IoError { .. } => false }
+    let ws_path = path_join(inspect_root, "workspace.blood")
+    let has_root_ws = try { is_regular_package_marker(ws_path)? } catch { std.sys.IoError { .. } => false }
+    let ws_members: Vec<str> = if has_root_ws {
+        match read_text_opt(ws_path) {
+            Option.Some(ws_txt) => bloodpool.core.parse_workspace_manifest(ws_txt)
+            Option.None => []
+        }
+    } else {
+        []
+    }
+
+    let pkg_info = bloodpool.core.parse_package_manifest(manifest_text)
+    if args.name.len() > 0u64 && pkg_info.name != args.name {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "package_name_mismatch",
+            message: "manifest declares `name: \"${pkg_info.name}\"`, which does not match expected `--name \"${args.name}\"`",
+            hint: "update `Package.name` in package.blood or pass `--name ${pkg_info.name}`",
+        })
+    }
+
+    let sources: Vec<str> = []
+    let scan_errors: Vec<bloodpool.core.Finding> = []
+    let src_root = if pkg_info.src_dir == "." { inspect_pkg_dir.clone() } else { path_join(inspect_pkg_dir, pkg_info.src_dir) }
+    if !is_confined_rel_subpath(pkg_info.src_dir) {
+        scan_errors.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "source_escapes_package",
+            message: "declared `src: \"${pkg_info.src_dir}\"` escapes the package directory",
+            hint: "set `src:` in package.blood to a relative subdirectory inside the package (e.g. \".\" or \"src\")",
+        })
+    } else {
+        let resolved_src = try { std.sys.Fs.resolve(src_root)? } catch {
+            std.sys.IoError { kind, path } => {
+                scan_errors.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "unreadable_source_dir",
+                    message: "declared source root '${path}' cannot be accessed: ${kind}",
+                    hint: "set `src:` in package.blood to an existing, readable directory",
+                })
+                ""
+            }
+        }
+        if resolved_src.len() > 0u64 {
+            if !path_within_root(resolved_src, inspect_pkg_dir) {
+                scan_errors.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "source_escapes_package",
+                    message: "resolved source root '${resolved_src}' escapes package directory '${inspect_pkg_dir}'",
+                    hint: "do not symlink or traverse `src:` outside the package directory",
+                })
+            } else {
+                let src_root_is_dir = try {
+                    let st = std.sys.Fs.stat(resolved_src)?
+                    st.kind is std.sys.FileKind.Dir
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        scan_errors.push(bloodpool.core.Finding {
+                            severity: "error",
+                            code: "unreadable_source_dir",
+                            message: "declared source root '${path}' cannot be accessed: ${kind}",
+                            hint: "set `src:` in package.blood to an existing, readable directory",
+                        })
+                        false
+                    }
+                }
+                if src_root_is_dir {
+                    collect_library_sources(resolved_src, inspect_pkg_dir, 0u64, mut sources, mut scan_errors)
+                } else if scan_errors.len() == 0u64 {
+                    scan_errors.push(bloodpool.core.Finding {
+                        severity: "error",
+                        code: "invalid_source_dir",
+                        message: "declared source root '${src_root}' is not a directory",
+                        hint: "set `src:` in package.blood to a directory containing `.blood` source files",
+                    })
+                }
+            }
+        }
+    }
+
+    let static_rep = bloodpool.core.run_static_preflight(bloodpool.core.StaticCheckInput {
+        manifest_text: manifest_text.clone(),
+        sources,
+        has_license,
+        has_bench_dir: has_bench,
+        has_root_workspace: has_root_ws,
+        workspace_members: ws_members,
+        allow_legacy_name: args.allow_legacy_name,
+    })
+    for se in scan_errors {
+        findings.push(se.clone())
+    }
+    for f in static_rep.findings {
+        findings.push(f.clone())
+    }
+    let final_security = if scan_errors.len() > 0u64 {
+        bloodpool.core.SecurityProfile {
+            zero_cap: static_rep.security.zero_cap,
+            zero_unsafe: false,
+            zero_ffi: static_rep.security.zero_ffi,
+            declared_caps: static_rep.security.declared_caps.clone(),
+        }
+    } else {
+        static_rep.security.clone()
+    }
+
+    let pkg_name = pkg_info.name.clone()
+
+    // Step 3: Isolated external consumer verification (catches local-vs-external caps/needs bugs!)
+    // Security: NEVER enable `BLOOD_PKG_ALLOW_LOCAL=1` for remote targets (prevents remote transitive `file://` deps!).
+    let external_checked = false
+    let external_check_ok = false
+    let tests_run = false
+    let tests_ok = false
+    let test_state = "skipped"
+    let tree_hash = ""
+    let commit = ""
+
+    let cache_dir = path_join(scratch, "cache")
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let child_env = if is_remote {
+        let env_keys: [str; 2] = ["BLOOD_TOOLCHAIN", "BLOOD_PKG_CACHE"]
+        let env_vals: [str; 2] = ["local", cache_dir.clone()]
+        Option.Some(child_env_allowlisted(env_keys, env_vals))
+    } else {
+        let env_keys: [str; 3] = ["BLOOD_TOOLCHAIN", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_PKG_CACHE"]
+        let env_vals: [str; 3] = ["local", "1", cache_dir.clone()]
+        Option.Some(child_env_allowlisted(env_keys, env_vals))
+    }
+
+    if !args.skip_external && pkg_name.len() > 0u64 {
+        external_checked = true
+        let consumer_parent = path_join(scratch, "work")
+        std.sys.Fs.make_dir_all(consumer_parent)?
+        verbose_log(args.global, "scaffolding isolated external consumer in ${consumer_parent}")
+
+        let new_out = run_cmd(blood_bin, ["new", "consumer"], consumer_parent, child_env, 60u64)?
+        if exit_code_of(new_out.status) != 0u8 {
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "external_scaffold_failed",
+                message: "failed to scaffold isolated consumer via `blood new`: ${first_nonempty_output(new_out)}",
+                hint: "ensure `blood` (v0.0.26+) is installed and on PATH (or set BLOOD_BIN)",
+            })
+        } else {
+            let consumer_dir = path_join(consumer_parent, "consumer")
+            let add_args: Vec<str> = ["pkg", "add"]
+            let fetch_ok = true
+
+            if is_remote {
+                add_args.push(remote_url.clone())
+                add_args.push("--name")
+                add_args.push(pkg_name.clone())
+                if remote_is_sha {
+                    add_args.push("--rev")
+                    add_args.push(remote_ref.clone())
+                } else {
+                    add_args.push("--tag")
+                    add_args.push(remote_ref.clone())
+                }
+                if args.subpath.len() > 0u64 {
+                    add_args.push("--path")
+                    add_args.push(args.subpath.clone())
+                }
+            } else {
+                // Guard against TMPDIR placed inside the candidate package (prevents recursive self-copy!)
+                let resolved_scratch = std.sys.Fs.resolve(scratch)?
+                if path_within_root(resolved_scratch, inspect_pkg_dir) {
+                    fetch_ok = false
+                    findings.push(bloodpool.core.Finding {
+                        severity: "error",
+                        code: "scratch_inside_package",
+                        message: "temporary directory '${resolved_scratch}' lies inside candidate package '${inspect_pkg_dir}'",
+                        hint: "set `TMPDIR` to a directory outside the package tree",
+                    })
+                } else {
+                    let snap_dir = path_join(scratch, "snapshot")
+                    copy_tree_for_snapshot(inspect_pkg_dir, inspect_pkg_dir, snap_dir, 0u64)?
+                    let tag_name = if pkg_info.version.len() > 0u64 { "v${pkg_info.version}" } else { "v0.0.0-check" }
+                    let snap_git_env = Option.Some(snapshot_git_env_allowlisted())
+                    let _ = run_cmd("git", ["init", "-q", "-b", "main"], snap_dir, snap_git_env, 30u64)?
+                    let _ = run_cmd("git", ["config", "user.email", "check@bloodpool.dev"], snap_dir, snap_git_env, 15u64)?
+                    let _ = run_cmd("git", ["config", "user.name", "bloodpool"], snap_dir, snap_git_env, 15u64)?
+                    let _ = run_cmd("git", ["add", "-A"], snap_dir, snap_git_env, 30u64)?
+                    let c_out = run_cmd("git", ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "publish check snapshot"], snap_dir, snap_git_env, 30u64)?
+                    let t_out = if exit_code_of(c_out.status) == 0u8 {
+                        run_cmd("git", ["-c", "tag.gpgsign=false", "tag", tag_name.clone()], snap_dir, snap_git_env, 15u64)?
+                    } else {
+                        c_out.clone()
+                    }
+                    if exit_code_of(c_out.status) != 0u8 || exit_code_of(t_out.status) != 0u8 {
+                        fetch_ok = false
+                        let detail = if exit_code_of(c_out.status) != 0u8 { first_nonempty_output(c_out) } else { first_nonempty_output(t_out) }
+                        findings.push(bloodpool.core.Finding {
+                            severity: "error",
+                            code: "snapshot_git_failed",
+                            message: "failed to stage local git snapshot for external fetch simulation: ${detail}",
+                            hint: "ensure `git` is installed and the package contains at least one commitable file",
+                        })
+                    } else {
+                        add_args.push("file://${snap_dir}")
+                        add_args.push("--name")
+                        add_args.push(pkg_name.clone())
+                        add_args.push("--tag")
+                        add_args.push(tag_name)
+                    }
+                }
+            }
+
+            if fetch_ok {
+                for cap in pkg_info.caps {
+                    add_args.push("--caps")
+                    add_args.push(cap.clone())
+                }
+                if pkg_info.has_ffi {
+                    add_args.push("--allow-ffi")
+                }
+
+                verbose_log(args.global, "running isolated `blood pkg add` for ${pkg_name}")
+                let add_out = run_cmd(blood_bin, add_args, consumer_dir, child_env, 180u64)?
+                let add_code = exit_code_of(add_out.status)
+                if add_code != 0u8 {
+                    let detail = first_nonempty_output(add_out)
+                    let hint = if add_code == 3u8 {
+                        "package requires capabilities/FFI/callbacks not declared in its own `package.blood` `caps` / `ffi`"
+                    } else {
+                        "fix manifest/git/dependency errors reported by `blood pkg add`"
+                    }
+                    findings.push(bloodpool.core.Finding {
+                        severity: "error",
+                        code: "external_fetch_failed",
+                        message: "external `blood pkg add` failed (exit ${add_code}): ${detail}",
+                        hint,
+                    })
+                } else {
+                    let lock_path = path_join(consumer_dir, "package.lock")
+                    if read_text_opt(lock_path) is Option.Some(lock_txt) {
+                        for ld in bloodpool.core.parse_package_lock(lock_txt) {
+                            if ld.name == pkg_name {
+                                tree_hash = ld.hash.clone()
+                                commit = ld.commit.clone()
+                                break
+                            }
+                        }
+                    }
+
+                    verbose_log(args.global, "running isolated external consumer `blood check`")
+                    let chk_out = run_cmd(blood_bin, ["check"], consumer_dir, child_env, 180u64)?
+                    if exit_code_of(chk_out.status) == 0u8 {
+                        external_check_ok = true
+                    } else {
+                        let detail = first_nonempty_output(chk_out)
+                        findings.push(bloodpool.core.Finding {
+                            severity: "error",
+                            code: "external_check_failed",
+                            message: "isolated external consumer `blood check` failed: ${detail}",
+                            hint: "ensure `package.blood` `caps` covers every `needs` used by public code, or split host-dependent code into a separate sub-package",
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 4: Optional `blood test` (runs cleanly even with `--skip-external`, reusing target-specific `child_env`!)
+    if args.run_tests && (!external_checked || external_check_ok) {
+        tests_run = true
+        verbose_log(args.global, "running `blood test` in ${inspect_pkg_dir}")
+        let test_out = run_cmd(blood_bin, ["test"], inspect_pkg_dir, child_env, 180u64)?
+        let t_code = exit_code_of(test_out.status)
+        if t_code == 0u8 {
+            tests_ok = true
+            test_state = "passed"
+        } else if is_zero_tests_output(t_code, test_out.stdout, test_out.stderr) {
+            tests_ok = false
+            test_state = "no_tests"
+            findings.push(bloodpool.core.Finding {
+                severity: "warning",
+                code: "no_tests",
+                message: "package has 0 discovered tests (`blood test` found no matching tests)",
+                hint: "add unit tests so Bloodpool verifies runtime behavior on both VM and native engines",
+            })
+        } else {
+            tests_ok = false
+            test_state = "failed"
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "package_tests_failed",
+                message: "`blood test` failed: ${first_nonempty_output(test_out)}",
+                hint: "fix failing package tests before publishing",
+            })
+        }
+    }
+
+    let has_error = for f in findings {
+        if f.severity == "error" { break true }
+    } else { false }
+    let exit_code: u8 = if has_error { 1u8 } else { 0u8 }
+    let err: Option<CliErrorDetail> = if has_error { first_error_detail(findings.view_of(), "publish_check_failed", "publish check failed") } else { Option.None }
+
+    CheckPublishReport {
+        schema_version: 1u64,
+        ok: !has_error,
+        exit_code,
+        error: err,
+        target: args.target.clone(),
+        package_name: pkg_name,
+        version: static_rep.version,
+        legacy_single_name: static_rep.legacy_single_name,
+        tree_hash,
+        commit,
+        external_checked,
+        external_check_ok,
+        tests_run,
+        tests_ok,
+        test_state,
+        security: final_security,
+        findings,
+    }
+}

@@ -1,0 +1,73 @@
+namespace bloodpool.core
+
+/// Strict SemVer 2.0.0 value backed by Blood's official `[pure]` `semver` package (`caps: []`).
+@derive(std.Eq, std.Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub pre: str
+    pub build: str
+}
+
+/// Strict SemVer 2.0.0 parser delegated to Blood's official `[pure]` `semver.Version.parse`
+/// (rejects leading `v`, leading zeroes on numeric core or numeric prerelease identifiers, and
+/// `u64` overflow).
+pub fn parse_semver(input: str) -> Option<SemVer> {
+    let parsed: Option<semver.Version> = try { Option.Some(semver.Version.parse(input)?) } catch {
+        semver.Error { .. } => Option.None
+    }
+    let Option.Some(v) = parsed else { return Option.None }
+    Option.Some(SemVer {
+        major: v.major,
+        minor: v.minor,
+        patch: v.patch,
+        pre: v.pre.as_str().to_owned(),
+        build: v.build.as_str().to_owned(),
+    })
+}
+
+pub fn is_valid_semver(input: str) -> bool {
+    parse_semver(input) is Option.Some(_)
+}
+
+/// Compares two SemVer 2.0.0 strings per SemVer §11 precedence via official `[pure]`
+/// `semver.Version.cmp_precedence` (build metadata ignored; numeric prerelease identifiers
+/// compared numerically without overflow; falls back to lexicographic compare on invalid inputs).
+/// Returns -1 if `a < b`, 0 if equal, +1 if `a > b`.
+pub fn compare_semver(a: str, b: str) -> i64 {
+    let va_opt: Option<semver.Version> = try { Option.Some(semver.Version.parse(a)?) } catch {
+        semver.Error { .. } => Option.None
+    }
+    let vb_opt: Option<semver.Version> = try { Option.Some(semver.Version.parse(b)?) } catch {
+        semver.Error { .. } => Option.None
+    }
+    match (va_opt, vb_opt) {
+        (Option.Some(va), Option.Some(vb)) => match va.cmp_precedence(vb) {
+            std.Ordering.Less => -1i64
+            std.Ordering.Equal => 0i64
+            std.Ordering.Greater => 1i64
+        }
+        (Option.Some(_), Option.None) => 1i64
+        (Option.None, Option.Some(_)) => -1i64
+        (Option.None, Option.None) => {
+            if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
+        }
+    }
+}
+
+/// Returns true iff `input` is a valid SemVer 2.0.0 prerelease version.
+pub fn is_prerelease(input: str) -> bool {
+    let parsed: Option<semver.Version> = try { Option.Some(semver.Version.parse(input)?) } catch {
+        semver.Error { .. } => Option.None
+    }
+    match parsed {
+        Option.Some(v) => v.is_prerelease()
+        Option.None => false
+    }
+}
+
+/// Returns true iff `a > b` per SemVer 2.0.0 §11 precedence.
+pub fn semver_gt(a: str, b: str) -> bool {
+    compare_semver(a, b) > 0i64
+}

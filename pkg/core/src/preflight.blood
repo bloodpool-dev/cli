@@ -1,0 +1,153 @@
+namespace bloodpool.core
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Finding {
+    pub severity: str
+    pub code: str
+    pub message: str
+    pub hint: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PreflightReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub package_name: str
+    pub version: str
+    pub legacy_single_name: bool
+    pub security: SecurityProfile
+    pub findings: Vec<Finding>
+}
+
+pub struct StaticCheckInput {
+    pub manifest_text: str
+    pub sources: Vec<str>
+    pub has_license: bool
+    pub has_bench_dir: bool
+    pub has_root_workspace: bool
+    pub workspace_members: Vec<str>
+    pub allow_legacy_name: bool
+}
+
+priv fn vec_contains(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Runs all deterministic static publish-readiness checks on a Blood package.
+pub fn run_static_preflight(input: StaticCheckInput) -> PreflightReport {
+    let pkg = parse_package_manifest(input.manifest_text)
+    let findings: Vec<Finding> = []
+    let legacy_single_name = false
+
+    // 1. Package name validation
+    match validate_package_name(pkg.name) {
+        NameStatus.ValidTwoSegment { .. } => ()
+        NameStatus.LegacySingleSegment { name } => {
+            legacy_single_name = true
+            let sev = if input.allow_legacy_name { "warning" } else { "error" }
+            findings.push(Finding {
+                severity: sev,
+                code: "single_segment_name",
+                message: "package '$name' uses a single-segment name; official publishing on Bloodpool requires `<scope>.<pkg>`",
+                hint: "rename to `<scope>.${name}` in package.blood and source namespaces (or pass --allow-legacy-name for pre-migration checks)",
+            })
+        }
+        NameStatus.Invalid { code, message, hint } => {
+            findings.push(Finding { severity: "error", code, message, hint })
+        }
+    }
+
+    // 2. Strict SemVer 2.0.0 check
+    if pkg.version.len() == 0u64 {
+        findings.push(Finding {
+            severity: "error",
+            code: "missing_version",
+            message: "package.blood does not declare a `version` field",
+            hint: "add `version: \"0.1.0\"` (strict SemVer 2.0.0 without leading 'v') to package.blood",
+        })
+    } else if !is_valid_semver(pkg.version) {
+        findings.push(Finding {
+            severity: "error",
+            code: "invalid_semver",
+            message: "version '${pkg.version}' is not valid strict SemVer 2.0.0",
+            hint: "use `MAJOR.MINOR.PATCH` without leading 'v' or leading zeros, e.g. \"0.1.0\"",
+        })
+    }
+
+    // 3. License presence check
+    if !input.has_license {
+        findings.push(Finding {
+            severity: "error",
+            code: "missing_license",
+            message: "no LICENSE file found in package or repository root",
+            hint: "add an explicit open-source LICENSE file (e.g. MIT or Apache-2.0)",
+        })
+    }
+
+    // 4. Capabilities explicitness warning (omitted caps = unrestricted host access)
+    if !pkg.has_caps {
+        findings.push(Finding {
+            severity: "warning",
+            code: "unbounded_caps",
+            message: "package.blood omits `caps: [...]`, which requests unrestricted host capabilities",
+            hint: "declare minimal explicit `caps: []` (or only required capabilities like `[.Scheduler]`)",
+        })
+    }
+
+    // 5. Stray pub fn main() or provide { Host } in library packages
+    let is_binary_app = pkg.entry.len() > 0u64
+    if !is_binary_app {
+        let has_main = false
+        let has_host = false
+        for s in input.sources {
+            if detect_stray_main(s) { has_main = true }
+            if detect_host_provide(s) { has_host = true }
+        }
+        if has_main {
+            findings.push(Finding {
+                severity: "error",
+                code: "stray_library_main",
+                message: "library package defines `pub fn main()`; fetched libraries with `main` leak host capability requirements to consumers",
+                hint: "move demo/example programs into a separate workspace member outside the library package",
+            })
+        }
+        if has_host {
+            findings.push(Finding {
+                severity: "error",
+                code: "library_host_provide",
+                message: "library package provides host layers (`std.sys.Host` / `std.tasks.PoolTasks`), which Blood refuses when fetched externally",
+                hint: "accept required services via `needs { ... }` instead of calling `provide { std.sys.Host }` inside a library",
+            })
+        }
+    }
+
+    // 6. bench/ workspace scaffolding check (Blue Bunker producer UX finding)
+    if input.has_bench_dir {
+        if !input.has_root_workspace || !vec_contains(input.workspace_members.view_of(), "bench") {
+            findings.push(Finding {
+                severity: "warning",
+                code: "bench_missing_workspace",
+                message: "`bench/` directory exists without a root `workspace.blood` listing `\"bench\"`",
+                hint: "add `Workspace { members: [\".\", \"bench\"] }` (note upstream #7415 when mixing with sibling deps) or keep bench standalone",
+            })
+        }
+    }
+
+    let security = compute_security_profile(pkg, input.sources.view_of())
+    let has_error = for f in findings {
+        if f.severity == "error" { break true }
+    } else { false }
+
+    PreflightReport {
+        schema_version: 1u64,
+        ok: !has_error,
+        package_name: pkg.name.clone(),
+        version: pkg.version.clone(),
+        legacy_single_name,
+        security,
+        findings,
+    }
+}

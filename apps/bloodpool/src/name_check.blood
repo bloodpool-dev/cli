@@ -1,0 +1,81 @@
+namespace bloodpool.cli
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct NameCheckReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: Option<CliErrorDetail>
+    pub candidate: str
+    pub status: str
+    pub scope: str
+    pub pkg: str
+    pub code: str
+    pub message: str
+    pub hint: str
+    pub is_official_blood_package: bool
+    pub normalized_github_scope: Option<str>
+}
+
+/// Executes `bloodpool name check <candidate>` locally against Blood external fetch rules,
+/// compiler-reserved builtin heads, the 128-entry Blood `0.0.28` official package catalog,
+/// Windows device names, and Bloodpool's two-segment `<scope>.<pkg>` policy.
+pub fn run_name_check(args: NameCheckCliArgs) -> NameCheckReport {
+    let norm: Option<str> = if args.github_handle.len() > 0u64 {
+        bloodpool.core.normalize_github_handle(args.github_handle)
+    } else {
+        Option.None
+    }
+    let is_official = bloodpool.core.is_official_blood_package(args.candidate)
+    match bloodpool.core.validate_package_name(args.candidate) {
+        bloodpool.core.NameStatus.ValidTwoSegment { scope, pkg } => NameCheckReport {
+            schema_version: 1u64,
+            ok: true,
+            exit_code: 0u8,
+            error: Option.None,
+            candidate: args.candidate.clone(),
+            status: "valid_two_segment",
+            scope,
+            pkg,
+            code: "ok",
+            message: "valid canonical two-segment `<scope>.<pkg>` package name",
+            hint: "",
+            is_official_blood_package: false,
+            normalized_github_scope: norm,
+        }
+        bloodpool.core.NameStatus.LegacySingleSegment { name } => {
+            let msg = "single-segment name '${name}' cannot be published officially; Bloodpool requires `<scope>.<pkg>`"
+            let h = "run `bloodpool rename -n <scope>.${name}`"
+            NameCheckReport {
+                schema_version: 1u64,
+                ok: false,
+                exit_code: 1u8,
+                error: Option.Some(CliErrorDetail { code: "single_segment_name", message: msg.clone(), hint: h.clone() }),
+                candidate: args.candidate.clone(),
+                status: "legacy_single_segment",
+                scope: "",
+                pkg: name,
+                code: "single_segment_name",
+                message: msg,
+                hint: h,
+                is_official_blood_package: false,
+                normalized_github_scope: norm,
+            }
+        }
+        bloodpool.core.NameStatus.Invalid { code, message, hint } => NameCheckReport {
+            schema_version: 1u64,
+            ok: false,
+            exit_code: 1u8,
+            error: Option.Some(CliErrorDetail { code: code.clone(), message: message.clone(), hint: hint.clone() }),
+            candidate: args.candidate.clone(),
+            status: if is_official { "official_blood_package" } else { "invalid" },
+            scope: "",
+            pkg: "",
+            code,
+            message,
+            hint,
+            is_official_blood_package: is_official,
+            normalized_github_scope: norm,
+        }
+    }
+}

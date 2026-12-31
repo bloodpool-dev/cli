@@ -1,0 +1,377 @@
+namespace bloodpool.core
+
+priv fn is_ns_boundary(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ';' || b == '.'
+}
+
+/// Byte-level substring match at `at` that NEVER slices `haystack` on UTF-8 codepoint boundaries,
+/// so multi-byte UTF-8 text (`é`, CJK, emojis) can never trigger a slice-boundary trap.
+priv fn bytes_match_at(haystack: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > haystack.len() { return false }
+    for k in 0u64..needle.len() {
+        if haystack.byte(at + k) != needle.byte(k) { return false }
+    }
+    true
+}
+
+/// Losslessly rewrites `namespace <old_name>` and `namespace <old_name>.<sub...>` declarations
+/// in Blood source code while leaving comments, string literals, and local identifiers untouched.
+/// Qualified `<old_name>.*` references in expressions/types are rewritten via Blood's own compiler
+/// diagnostics (`parse_unbound_package_sites` + `apply_compiler_guided_rewrites`) so Blood's real
+/// lexical resolver handles every shadowing/pattern/closure/match-arm construct with zero guessing.
+pub fn rewrite_source_namespace(source: str, old_name: str, new_name: str) -> (str, u64) {
+    if old_name.len() == 0u64 || new_name.len() == 0u64 || old_name == new_name {
+        return (source.clone(), 0u64)
+    }
+    let masked = strip_comments_and_strings(source)
+    if masked.len() != source.len() {
+        return (source.clone(), 0u64)
+    }
+
+    let n = masked.len()
+    let out: Vec<u8> = []
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        if bytes_match_at(masked, i, "namespace")
+            && (i == 0u64 || !is_word_byte(masked.byte(i - 1u64)))
+            && (i + 9u64 == n || !is_word_byte(masked.byte(i + 9u64)))
+        {
+            let j = i + 9u64
+            while j < n && (masked.byte(j) == ' ' || masked.byte(j) == '\t') {
+                j += 1u64
+            }
+            if j > i + 9u64 && bytes_match_at(masked, j, old_name) {
+                let after = j + old_name.len()
+                let boundary_ok = after == n || is_ns_boundary(masked.byte(after))
+                if boundary_ok {
+                    for k in i..j { out.push(source.byte(k)) }
+                    for k in 0u64..new_name.len() { out.push(new_name.byte(k)) }
+                    count += 1u64
+                    i = after
+                    continue
+                }
+            }
+        }
+        out.push(source.byte(i))
+        i += 1u64
+    }
+
+    if count == 0u64 {
+        return (source.clone(), 0u64)
+    }
+    (std.text.from_utf8_lossy(out.view_of()), count)
+}
+
+@derive(std.Eq, std.Show)
+pub struct UnboundRefSite {
+    pub file: str
+    pub line: u64
+    pub col: u64
+}
+
+@derive(std.Json)
+priv struct BloodCheckJson {
+    pub ok: bool = false
+    pub diagnostics: Vec<str> = []
+}
+
+priv fn parse_u64_digits(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return Option.None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+        let d = (b - '0').to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 { return Option.None }
+        acc = acc * 10u64 + d
+    }
+    Option.Some(acc)
+}
+
+priv fn find_sub_byte(s: str, pat: str, start: u64) -> Option<u64> {
+    if pat.len() == 0u64 || start + pat.len() > s.len() { return Option.None }
+    let i = start
+    while i + pat.len() <= s.len() {
+        if bytes_match_at(s, i, pat) { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn parse_file_line_col_suffix(loc: str) -> Option<UnboundRefSite> {
+    // Parse `<file>:<line>:<col>` from the right so Windows drive colons (`C:\...`) stay intact!
+    let n = loc.len()
+    let last_colon: Option<u64> = Option.None
+    let prev_colon: Option<u64> = Option.None
+    let i: u64 = 0u64
+    while i < n {
+        if loc.byte(i) == ':' {
+            prev_colon = last_colon
+            last_colon = Option.Some(i)
+        }
+        i += 1u64
+    }
+    let Option.Some(c2) = last_colon else { return Option.None }
+    let Option.Some(c1) = prev_colon else { return Option.None }
+    if c1 == 0u64 || c2 <= c1 + 1u64 || c2 + 1u64 >= n { return Option.None }
+
+    let file_b: Vec<u8> = []
+    for k in 0u64..c1 { file_b.push(loc.byte(k)) }
+    let line_b: Vec<u8> = []
+    for k in (c1 + 1u64)..c2 { line_b.push(loc.byte(k)) }
+    let col_b: Vec<u8> = []
+    for k in (c2 + 1u64)..n { col_b.push(loc.byte(k)) }
+
+    let Option.Some(line) = parse_u64_digits(std.text.from_utf8_lossy(line_b.view_of())) else { return Option.None }
+    let Option.Some(col) = parse_u64_digits(std.text.from_utf8_lossy(col_b.view_of())) else { return Option.None }
+    if line == 0u64 || col == 0u64 { return Option.None }
+    Option.Some(UnboundRefSite {
+        file: std.text.from_utf8_lossy(file_b.view_of()),
+        line,
+        col,
+    })
+}
+
+/// Parses `blood check --all-errors --json` output and extracts exact `(file, line, col)` sites
+/// where Blood's compiler reported `rejected unbound_name: <old_name>(.<rest>)`.
+pub fn parse_unbound_package_sites(check_json: str, old_name: str) -> Vec<UnboundRefSite> {
+    let out: Vec<UnboundRefSite> = []
+    if old_name.len() == 0u64 { return out }
+    let doc = try { std.json.decode<BloodCheckJson>(check_json.trim())? } catch {
+        std.json.Bad { .. } => return out
+    }
+    let tag_prefix = "rejected unbound_name: "
+    let old_head = old_name.split(".")[0u64].clone()
+    for diag in doc.diagnostics {
+        let first_line = diag.split("\n")[0u64]
+        let Option.Some(pos) = find_sub_byte(first_line, tag_prefix, 0u64) else { continue }
+        let name_start = pos + tag_prefix.len()
+        let match_end: Option<u64> = if bytes_match_at(first_line, name_start, old_name) {
+            let after_old = name_start + old_name.len()
+            if after_old < first_line.len() && first_line.byte(after_old) == '.' {
+                Option.Some(after_old)
+            } else if bytes_match_at(first_line, after_old, " (") {
+                // Blood v0.0.26 `[load]` format: `rejected unbound_name: <head> (<file>) at <file>:<line>:<col>`
+                // Qualified `<old_name>.` verification is also strictly enforced at `(line, col)` in `apply_compiler_guided_rewrites`!
+                Option.Some(after_old)
+            } else {
+                Option.None
+            }
+        } else if old_head != old_name && bytes_match_at(first_line, name_start, old_head) {
+            let after_head = name_start + old_head.len()
+            if bytes_match_at(first_line, after_head, " (") {
+                Option.Some(after_head)
+            } else {
+                Option.None
+            }
+        } else {
+            Option.None
+        }
+        let Option.Some(after_old) = match_end else { continue }
+
+        // Extract ` at <file>:<line>:<col>` preserving spaces in file paths (e.g. `src/my file.blood:3:18`),
+        // trimming optional trailing ` (expr N)` suffix emitted by check/access diagnostics.
+        let Option.Some(at_pos) = find_sub_byte(first_line, ") at ", after_old) else { continue }
+        let loc_start = at_pos + 5u64
+        let loc_end = match find_sub_byte(first_line, " (expr ", loc_start) {
+            Option.Some(ep) => ep
+            Option.None => first_line.len()
+        }
+        let loc_b: Vec<u8> = []
+        for k in loc_start..loc_end {
+            let b = first_line.byte(k)
+            if b == '\r' || b == '\n' { break }
+            loc_b.push(b)
+        }
+        if parse_file_line_col_suffix(std.text.from_utf8_lossy(loc_b.view_of()).trim()) is Option.Some(site) {
+            let dup = for s in out {
+                if s.file == site.file && s.line == site.line && s.col == site.col { break true }
+            } else { false }
+            if !dup {
+                out.push(site)
+            }
+        }
+    }
+    out
+}
+
+priv fn line_start_offset(source: str, target_line_1based: u64) -> Option<u64> {
+    if target_line_1based == 0u64 { return Option.None }
+    if target_line_1based == 1u64 { return Option.Some(0u64) }
+    let cur: u64 = 1u64
+    let n = source.len()
+    for i in 0u64..n {
+        if source.byte(i) == '\n' {
+            cur += 1u64
+            if cur == target_line_1based {
+                return Option.Some(i + 1u64)
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn utf8_char_offset_on_line(source: str, line_start: u64, col_1based: u64) -> Option<u64> {
+    if col_1based == 0u64 { return Option.None }
+    let target_chars = col_1based - 1u64
+    let seen: u64 = 0u64
+    let i = line_start
+    let n = source.len()
+    while i < n && source.byte(i) != '\n' {
+        if seen == target_chars { return Option.Some(i) }
+        // Advance one UTF-8 scalar value (lead byte + continuation bytes 10xxxxxx)
+        i += 1u64
+        while i < n && (source.byte(i) & 0xC0u8) == 0x80u8 { i += 1u64 }
+        seen += 1u64
+    }
+    if seen == target_chars { Option.Some(i) } else { Option.None }
+}
+
+/// Returns true if `source` (outside comments, literal strings, and `namespace` declarations)
+/// already contains a standalone identifier equal to `ident` (e.g. a local variable or parameter
+/// named `alice` that could silently capture a newly inserted `alice.discord.*` reference!).
+pub fn source_has_target_head_identifier(source: str, ident: str) -> bool {
+    if ident.len() == 0u64 { return false }
+    let masked = strip_comments_and_strings(source)
+    let n = masked.len()
+    let i: u64 = 0u64
+    while i < n {
+        // Skip `namespace <path>` declaration lines so our own renamed `namespace alice.discord` is ignored
+        if bytes_match_at(masked, i, "namespace")
+            && (i == 0u64 || !is_word_byte(masked.byte(i - 1u64)))
+            && (i + 9u64 == n || !is_word_byte(masked.byte(i + 9u64)))
+        {
+            while i < n && masked.byte(i) != '\n' && masked.byte(i) != ';' { i += 1u64 }
+            continue
+        }
+        if bytes_match_at(masked, i, ident) {
+            let prev_ok = i == 0u64 || (!is_word_byte(masked.byte(i - 1u64)) && masked.byte(i - 1u64) != '.')
+            let after = i + ident.len()
+            // Ignore qualified package paths (`alice.discord.*`, `alice.other.*`, `discord.hi()`);
+            // local binding declarations (`let alice`, `fn f(alice: ...)`, `for alice`, `Some(alice)`, `|alice|`)
+            // are NEVER immediately followed by `.`!
+            let next_non_ws = after
+            while next_non_ws < n && (masked.byte(next_non_ws) == ' ' || masked.byte(next_non_ws) == '\t') {
+                next_non_ws += 1u64
+            }
+            let next_is_dot = next_non_ws < n && masked.byte(next_non_ws) == '.'
+            let next_ok = (after == n || !is_word_byte(masked.byte(after))) && !next_is_dot
+            if prev_ok && next_ok {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Applies compiler-confirmed `(line, col)` rewrites of `old_name` -> `new_name` to `source`.
+/// Verifies every site matches `old_name` at a clean identifier boundary before splicing, so
+/// comments, string literals, and compiler-resolved local shadows are NEVER touched.
+pub fn apply_compiler_guided_rewrites(
+    source: str,
+    sites: [UnboundRefSite],
+    old_name: str,
+    new_name: str,
+) -> (str, u64) {
+    if old_name.len() == 0u64 || new_name.len() == 0u64 || old_name == new_name || sites.len() == 0u64 {
+        return (source.clone(), 0u64)
+    }
+    let offsets: Vec<u64> = []
+    for s in sites {
+        let Option.Some(ls) = line_start_offset(source, s.line) else { continue }
+        // Blood diagnostics report 1-based Unicode-scalar columns (`snippet.blood:42-54`);
+        // convert scalar column directly to byte offset so preceding Unicode never shifts onto literal text!
+        let picked: Option<u64> = match utf8_char_offset_on_line(source, ls, s.col) {
+            Option.Some(off) if bytes_match_at(source, off, old_name) => Option.Some(off)
+            _ => Option.None
+        }
+        if picked is Option.Some(off) {
+            let prev_ok = off == 0u64 || (!is_word_byte(source.byte(off - 1u64)) && source.byte(off - 1u64) != '.')
+            let after = off + old_name.len()
+            // Strictly require qualified `<old_name>.<rest>` package reference at `(line, col)` so bare
+            // unbound local identifiers matching `<old_name>` are NEVER rewritten!
+            let next_ok = after < source.len() && source.byte(after) == '.'
+            if prev_ok && next_ok {
+                let dup = for existing in offsets { if existing == off { break true } } else { false }
+                if !dup {
+                    offsets.push(off)
+                }
+            }
+        }
+    }
+    if offsets.len() == 0u64 {
+        return (source.clone(), 0u64)
+    }
+    // Sort offsets ascending (insertion sort)
+    let m = offsets.len()
+    let i: u64 = 1u64
+    while i < m {
+        let j = i
+        while j > 0u64 && offsets[j] < offsets[j - 1u64] {
+            let tmp = offsets[j - 1u64]
+            offsets[j - 1u64] = offsets[j]
+            offsets[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+
+    let out: Vec<u8> = []
+    let cursor: u64 = 0u64
+    let count: u64 = 0u64
+    for off in offsets {
+        if off < cursor { continue }
+        for k in cursor..off { out.push(source.byte(k)) }
+        for k in 0u64..new_name.len() { out.push(new_name.byte(k)) }
+        cursor = off + old_name.len()
+        count += 1u64
+    }
+    for k in cursor..source.len() { out.push(source.byte(k)) }
+    (std.text.from_utf8_lossy(out.view_of()), count)
+}
+
+/// Updates `--name <old_name>` and standalone `name: "<old_name>"` occurrences in README / docs
+/// using pure byte-level matching (UTF-8 multi-byte safe) and strict word-boundary checks so
+/// fields like `username: "<old_name>"` or `display_name: "<old_name>"` are never altered.
+pub fn rewrite_readme_install_hints(readme: str, old_name: str, new_name: str) -> (str, u64) {
+    if old_name.len() == 0u64 || new_name.len() == 0u64 || old_name == new_name {
+        return (readme.clone(), 0u64)
+    }
+    let pat1 = "--name ${old_name}"
+    let rep1 = "--name ${new_name}"
+    let pat2 = "name: \"${old_name}\""
+    let rep2 = "name: \"${new_name}\""
+
+    let out: Vec<u8> = []
+    let count: u64 = 0u64
+    let n = readme.len()
+    let i: u64 = 0u64
+    while i < n {
+        let prev_ok = i == 0u64 || !is_word_byte(readme.byte(i - 1u64))
+        if prev_ok && bytes_match_at(readme, i, pat1) {
+            let after = i + pat1.len()
+            let ok = after == n || (!is_word_byte(readme.byte(after)) && readme.byte(after) != '.')
+            if ok {
+                for k in 0u64..rep1.len() { out.push(rep1.byte(k)) }
+                count += 1u64
+                i = after
+                continue
+            }
+        }
+        if prev_ok && bytes_match_at(readme, i, pat2) {
+            for k in 0u64..rep2.len() { out.push(rep2.byte(k)) }
+            count += 1u64
+            i = i + pat2.len()
+            continue
+        }
+        out.push(readme.byte(i))
+        i += 1u64
+    }
+    if count == 0u64 {
+        return (readme.clone(), 0u64)
+    }
+    (std.text.from_utf8_lossy(out.view_of()), count)
+}

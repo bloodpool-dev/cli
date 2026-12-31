@@ -1,0 +1,1603 @@
+namespace bloodpool.cli
+
+pub const DEFAULT_REGISTRY_ORIGIN: str = "https://bloodpool.dev"
+
+/// Uniform machine-readable error object included on ALL `ok: false` JSON responses (§1.2.1).
+@derive(std.Eq, std.Show, std.Json)
+pub struct CliErrorDetail {
+    pub code: str
+    pub message: str
+    pub hint: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct GlobalCliOpts {
+    pub json: bool = false
+    pub quiet: bool = false
+    pub verbose: bool = false
+    pub registry: str = DEFAULT_REGISTRY_ORIGIN
+}
+
+@derive(std.Eq, std.Show)
+pub struct CheckPublishArgs {
+    pub target: str
+    pub target_parsed: bloodpool.core.ParsedTarget
+    pub name: str
+    pub tag: str
+    pub subpath: str
+    pub allow_legacy_name: bool
+    pub skip_external: bool
+    pub run_tests: bool
+    pub global: GlobalCliOpts
+}
+
+@derive(std.Eq, std.Show)
+pub struct AddArgs {
+    pub spec: str
+    pub target_parsed: bloodpool.core.ParsedTarget
+    pub name: str
+    pub tag: str
+    pub rev: str
+    pub subpath: str
+    pub version_floor: str
+    pub expected_hash: str = ""
+    pub caps: Vec<str>
+    pub allow_ffi: bool
+    pub allow_callbacks: Vec<str>
+    pub allow_recent: bool = false
+    pub allow_insecure_http: bool = false
+    pub is_test: bool
+    pub dry_run: bool
+    pub global: GlobalCliOpts
+}
+
+@derive(std.Eq, std.Show)
+pub struct RenameArgs {
+    pub target: str
+    pub from_name: str
+    pub new_name: str
+    pub dry_run: bool
+    pub global: GlobalCliOpts
+}
+
+@derive(std.Eq, std.Show)
+pub struct NameCheckCliArgs {
+    pub candidate: str
+    pub github_handle: str
+    pub global: GlobalCliOpts
+}
+
+@derive(std.Eq, std.Show)
+pub struct SearchCliArgs {
+    pub query: str
+    pub zero_cap: bool
+    pub verified: bool
+    pub limit: i64
+    pub cursor: i64
+    pub global: GlobalCliOpts
+}
+
+@derive(std.Eq, std.Show)
+pub struct InfoCliArgs {
+    pub spec: str
+    pub target_parsed: bloodpool.core.ParsedTarget
+    pub global: GlobalCliOpts
+}
+
+@derive(std.Eq, std.Show)
+pub struct YankCliArgs {
+    pub blood_name: str
+    pub version: str
+    pub reason: str
+    pub key_path: str
+    pub principal: str = ""
+    pub dry_run: bool
+    pub global: GlobalCliOpts
+}
+
+@derive(std.Eq, std.Show)
+pub struct PublishCliArgs {
+    pub target: str
+    pub tag: str
+    pub key_path: str
+    pub principal: str = ""
+    pub dry_run: bool
+    pub global: GlobalCliOpts
+}
+
+@derive(std.Eq, std.Show)
+pub struct PublishStatusCliArgs {
+    pub spec: Option<str>
+    pub global: GlobalCliOpts
+}
+
+@derive(std.Eq, std.Show)
+pub struct AuthCliArgs {
+    pub subcommand_path: Vec<str>
+    pub positionals: Vec<str>
+    pub principal: str = ""
+    pub package_filter: str = ""
+    pub oidc_operation: str = "publish"
+    pub oidc_vcs_origin: str = "https://github.com"
+    pub oidc_owner_id: str = ""
+    pub oidc_repo_id: str = ""
+    pub oidc_workflow: str = ""
+    pub oidc_ref_prefix: str = "refs/tags/"
+    pub global: GlobalCliOpts
+}
+
+@derive(std.Eq, std.Show)
+pub enum CliCommand {
+    Help { path: Vec<str>, text: str, json: bool }
+    Version { json: bool }
+    Completions { shell: str, bin_name: str, text: str, json: bool }
+    Add { args: AddArgs }
+    Search { args: SearchCliArgs }
+    Info { args: InfoCliArgs }
+    Yank { args: YankCliArgs }
+    Rename { args: RenameArgs }
+    Publish { args: PublishCliArgs }
+    PublishCheck { args: CheckPublishArgs }
+    PublishStatus { args: PublishStatusCliArgs }
+    NameCheck { args: NameCheckCliArgs }
+    Auth { args: AuthCliArgs }
+    UsageError { code: str, message: str, hint: str, json: bool }
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn is_commit_sha(s: str) -> bool {
+    let n = s.len()
+    if n != 40u64 && n != 64u64 { return false }
+    for i in 0u64..n {
+        if !is_hex_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn is_valid_lowercase_blake3(h: str) -> bool {
+    if !h.starts_with("blake3:") || h.len() != 71u64 { return false }
+    for i in 7u64..71u64 {
+        let b = h.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns true iff `host` is a loopback, link-local, local/internal domain, or ANY numeric/IPv4
+/// literal (including decimal, octal `0177.0.0.1`, hex `0x7f.0.0.1`, or shorthand `127.1`).
+/// Public DNS TLDs never begin with an ASCII digit (RFC 1123 / IANA).
+priv fn is_private_or_local_host(host: str) -> bool {
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+    {
+        return true
+    }
+    let parts = host.split(".")
+    if parts.len() > 0u64 {
+        let last = parts[parts.len() - 1u64]
+        if last.len() > 0u64 {
+            let b0 = last.byte(0u64)
+            if b0 >= '0' && b0 <= '9' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Syntactically validates `--registry <https-url>`: strict HTTPS single origin (no userinfo, path,
+/// query, fragment, IPv6/IPv4 literal, or local/internal hostname suffix).
+/// Note: DNS-resolved IP checks against private/loopback ranges are enforced at connect time by the P1 HTTP client.
+pub fn validate_registry_origin(raw: str) -> Option<str> {
+    let Option.Some(canon) = bloodpool.core.canonicalize_https_origin(raw) else { return Option.None }
+    let after_scheme = canon[8u64..canon.len()].clone()
+    let host = after_scheme.split(":")[0u64].clone()
+    if is_private_or_local_host(host) {
+        return Option.None
+    }
+    Option.Some(canon)
+}
+
+/// Preserves exact `host[:port]` authority (with `:443` already stripped by `canonicalize_https_origin`)
+/// so custom registries on non-443 ports match `parse_target` cleanly!
+priv fn extract_authority_from_origin(origin: str) -> str {
+    if !origin.starts_with("https://") { return "bloodpool.dev" }
+    origin[8u64..origin.len()].clone()
+}
+
+/// Strips userinfo (`user:pass@`), query (`?...`), and fragment (`#...`) for ANY URI scheme
+/// (case-insensitive `HTTPS://`, `ftp://`, etc.) before echoing an invalid `--registry` value in
+/// diagnostics so secrets never leak into terminal/JSON/CI logs.
+pub fn redact_url_for_error(raw: str) -> str {
+    let s = raw.clone()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '?' || b == '#' {
+            s = s[0u64..i].clone()
+            break
+        }
+    }
+    let scheme_end: u64 = 0u64
+    if s.len() >= 3u64 {
+        for i in 0u64..(s.len() - 2u64) {
+            if bytes_match_at_cli(s, i, "://") {
+                scheme_end = i + 3u64
+                break
+            }
+        }
+    }
+    if scheme_end > 0u64 {
+        let rest = s[scheme_end..s.len()].clone()
+        let slash_pos = rest.len()
+        for i in 0u64..rest.len() {
+            if rest.byte(i) == '/' { slash_pos = i; break }
+        }
+        let at_pos: Option<u64> = Option.None
+        for i in 0u64..slash_pos {
+            if rest.byte(i) == '@' { at_pos = Option.Some(i) }
+        }
+        if at_pos is Option.Some(ai) {
+            let prefix = s[0u64..scheme_end].clone()
+            let suffix = rest[(ai + 1u64)..rest.len()].clone()
+            return "${prefix}<redacted>@${suffix}"
+        }
+    }
+    s
+}
+
+/// Parses non-negative search cursor/limit integers (`0..=999_999_999_999`, matching server's 12-digit `parse_query_i64` cap).
+priv fn parse_nonneg_i64_cli(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0u64 || t.len() > 12u64 { return Option.None }
+    let acc: i64 = 0i64
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+        acc = acc * 10i64 + (b - '0').to_i64()
+    }
+    Option.Some(acc)
+}
+
+/// Overflow-checked positive 64-bit integer parser (`1..=9223372036854775807`, 1..=19 digits, no leading '0')
+/// for account, key, and OIDC policy database IDs.
+priv fn parse_pos_i64_cli(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() == 0u64 || t.len() > 19u64 || t.byte(0u64) == '0' { return Option.None }
+    let acc: i64 = 0i64
+    let max_div10: i64 = 922_337_203_685_477_580i64
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return Option.None }
+        let d = (b - '0').to_i64()
+        if acc > max_div10 || (acc == max_div10 && d > 7i64) { return Option.None }
+        acc = acc * 10i64 + d
+    }
+    if acc > 0i64 { Option.Some(acc) } else { Option.None }
+}
+
+priv fn is_positive_numeric_id_cli(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 20u64 || s.byte(0u64) == '0' { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn is_safe_github_workflow_path_cli(p: str) -> bool {
+    let prefix = ".github/workflows/"
+    if !p.starts_with(prefix) || p.len() <= prefix.len() || p.len() > 256u64 { return false }
+    if p.contains("..") || p.contains("@") || p.contains("\\") { return false }
+    let file = p[prefix.len()..p.len()].clone()
+    if file.contains("/") || file.starts_with(".") { return false }
+    for i in 0u64..p.len() {
+        let b = p.byte(i)
+        if b <= 32u8 || b >= 127u8 { return false }
+    }
+    file.ends_with(".yml") || file.ends_with(".yaml")
+}
+
+priv fn is_safe_oidc_ref_prefix_cli(op: str, r: str) -> bool {
+    let required_pfx = if op == "publish" { "refs/tags/" } else { "refs/" }
+    if !r.starts_with(required_pfx) || r.len() > 128u64 { return false }
+    if op == "yank" && r.len() <= 5u64 { return false }
+    if r.contains("..") || r.contains("//") || r.contains("@{") || r.ends_with(".") { return false }
+    let body = if r.ends_with("/") { r[0u64..(r.len() - 1u64)].clone() } else { r.clone() }
+    for seg in body.split("/") {
+        if seg.len() == 0u64 || seg.starts_with(".") || seg.ends_with(".") || seg.ends_with(".lock") {
+            return false
+        }
+        for i in 0u64..seg.len() {
+            let b = seg.byte(i)
+            if b <= 32u8 || b >= 127u8 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_valid_git_ref_cli(r: str) -> bool {
+    if r.len() == 0u64 || r.len() > 128u64 || r.starts_with("-") || r.starts_with("/") || r.ends_with("/")
+        || r.contains("..") || r.contains("//") || r.contains("@")
+    {
+        return false
+    }
+    for seg in r.split("/") {
+        if seg.len() == 0u64 || seg.starts_with(".") || seg.ends_with(".") || seg.ends_with(".lock") {
+            return false
+        }
+        for i in 0u64..seg.len() {
+            let b = seg.byte(i)
+            if b <= 32u8 || b == 127u8 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_valid_cli_ident(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 128u64 { return false }
+    let b0 = s.byte(0u64)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_') { return false }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// Syntactically validates a capability identifier (`[A-Za-z][A-Za-z0-9_]*`, max 64 chars) without
+/// hardcoding a single Blood toolchain version's capability list; version-exact capability membership
+/// is enforced authoritatively by the local `blood pkg add` binary.
+pub fn is_valid_cap_ident(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 64u64 { return false }
+    let b0 = s.byte(0u64)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')) { return false }
+    for i in 1u64..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a Blood package name override (`--name`): lowercase ASCII dot-separated segments
+/// matching Blood's native `pkg add --name` grammar (`[a-z][a-z0-9_]*`).
+priv fn is_safe_pkg_override_name(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 128u64 || s.starts_with("-") || s.starts_with(".") || s.ends_with(".") || s.contains("..") {
+        return false
+    }
+    for seg in s.split(".") {
+        if seg.len() == 0u64 { return false }
+        let b0 = seg.byte(0u64)
+        if b0 < 'a' || b0 > 'z' { return false }
+        for i in 1u64..seg.len() {
+            let b = seg.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@derive(std.Eq, std.Show)
+priv struct MatchedFlag {
+    pub name: str
+    pub value: str
+}
+
+@derive(std.Eq, std.Show)
+priv struct MatchedCmd {
+    pub path: Vec<str>
+    pub flags: Vec<MatchedFlag>
+    pub positionals: Vec<str>
+}
+
+priv fn MatchedCmd.has_flag(cmd: MatchedCmd, long_name: str) -> bool {
+    for f in cmd.flags {
+        if f.name == long_name { return true }
+    }
+    false
+}
+
+priv fn MatchedCmd.flag_value(cmd: MatchedCmd, long_name: str) -> Option<str> {
+    let found: Option<str> = Option.None
+    for f in cmd.flags {
+        if f.name == long_name { found = Option.Some(f.value.clone()) }
+    }
+    found
+}
+
+priv fn MatchedCmd.flag_values(cmd: MatchedCmd, long_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in cmd.flags {
+        if f.name == long_name { out.push(f.value.clone()) }
+    }
+    out
+}
+
+priv fn add_flag(mut s: cli.Spec, cmd: cli.CmdId, long_name: str, short_name: str, help_txt: str, prescan: bool) {
+    let _ = cli.arg(mut s, cmd, long_name.clone(), cli.Kind.Flag, cli.Attrs {
+        role: cli.ArgRole.Flag { short: short_name.clone(), long: long_name.clone() },
+        help: help_txt.clone(),
+        opts: cli.ArgOptions { prescan },
+    })
+}
+
+priv struct OptDef {
+    pub long: str
+    pub short: str = ""
+    pub value_name: str
+    pub help: str
+    pub repeatable: bool = false
+    pub complete: str = "none"
+    pub choices: Vec<str> = []
+}
+
+priv fn add_opt(mut s: cli.Spec, cmd: cli.CmdId, move opt: OptDef) {
+    let kind = if opt.repeatable { cli.Kind.Many } else { cli.Kind.Maybe }
+    let _ = cli.arg(mut s, cmd, opt.long.clone(), kind, cli.Attrs {
+        role: cli.ArgRole.Option { short: opt.short, long: opt.long, value_name: opt.value_name },
+        help: opt.help,
+        complete: opt.complete,
+        choices: opt.choices,
+    })
+}
+
+priv fn add_pos(mut s: cli.Spec, cmd: cli.CmdId, val_name: str, help_txt: str, complete_hint: str, move choices_list: Vec<str>) {
+    let _ = cli.arg(mut s, cmd, "args", cli.Kind.Many, cli.Attrs {
+        role: cli.ArgRole.Positional { value_name: val_name.clone() },
+        help: help_txt.clone(),
+        complete: complete_hint.clone(),
+        choices: move choices_list,
+    })
+}
+
+priv struct BuiltCliSpec {
+    pub spec: cli.Spec
+    pub root_def: cli.CmdId
+}
+
+/// Builds the complete declarative Unix command tree (`docs/ux-ax-user-stories.md` §1.2)
+/// powered directly by Blood's official standard-library `std/cli` (`namespace cli`),
+/// giving unified parsing, help rendering, and native Bash/Zsh/Fish shell completions.
+priv fn build_bloodpool_cli_spec_inner(bin_name: str) -> BuiltCliSpec {
+    let s = cli.root(bin_name.clone(), "Verified, capability-audited package registry & CLI for Blood")
+    add_flag(mut s, cli.ROOT_CMD, "json", "", "Emit strict schema_version=1 JSON on stdout", true)
+    add_opt(mut s, cli.ROOT_CMD, OptDef { long: "registry", value_name: "HTTPS_URL", help: "Registry HTTPS origin (default: https://bloodpool.dev)" })
+    add_flag(mut s, cli.ROOT_CMD, "quiet", "q", "Suppress normal output on success (errors and --json still emit)", false)
+    add_flag(mut s, cli.ROOT_CMD, "verbose", "v", "Show verbose execution diagnostics on stderr", false)
+
+    // Root-local `--version` / `-V` (does not leak into `add --version <SEMVER>` or subcommands!)
+    let root_def = cli.default_sub(mut s, cli.ROOT_CMD, "")
+    add_flag(mut s, root_def, "version", "V", "Show Bloodpool CLI version", false)
+
+    // add
+    let c_add = cli.sub(mut s, cli.ROOT_CMD, "add", "Safely install a Blood package (zero auto-grant, 24h cooldown fail-closed)")
+    add_opt(mut s, c_add, OptDef { long: "name", value_name: "PKG_NAME", help: "Override Package.name (remote/local targets)" })
+    add_opt(mut s, c_add, OptDef { long: "tag", value_name: "TAG", help: "Git tag for remote HTTPS URLs" })
+    add_opt(mut s, c_add, OptDef { long: "rev", value_name: "SHA", help: "Git commit SHA (40 or 64 hex chars)" })
+    add_opt(mut s, c_add, OptDef { long: "path", value_name: "SUBPATH", help: "Confined monorepo subdirectory (remote Git targets)", complete: "dirs" })
+    add_opt(mut s, c_add, OptDef { long: "version", value_name: "SEMVER", help: "Minimum SemVer floor for Dep.version (Git/registry targets)" })
+    add_opt(mut s, c_add, OptDef { long: "hash", value_name: "BLAKE3", help: "Expected lowercase blake3:<64-hex> tree hash" })
+    add_opt(mut s, c_add, OptDef { long: "caps", value_name: "CAP[,CAP...]", help: "Explicitly approve capability (repeatable or comma-separated)", repeatable: true })
+    add_flag(mut s, c_add, "allow-ffi", "", "Explicitly approve native FFI", false)
+    add_opt(mut s, c_add, OptDef { long: "allow-callback", value_name: "IDENT", help: "Explicitly approve FFI callback (repeatable)", repeatable: true })
+    add_flag(mut s, c_add, "allow-recent", "", "Explicitly override 24h cooldown on pinned registry version", false)
+    add_flag(mut s, c_add, "allow-insecure-http", "", "Guard flag for http:// Git URL (requires full commit SHA + --hash)", false)
+    add_flag(mut s, c_add, "test", "", "Add dependency to test_deps", false)
+    add_flag(mut s, c_add, "dry-run", "", "Run native dry-run authority & dependency preflight without modifying project files", false)
+    add_pos(mut s, c_add, "TARGET", "Registry package, official package, local ./dir, or VCS spec", "", [])
+
+    // search
+    let c_search = cli.sub(mut s, cli.ROOT_CMD, "search", "Search or browse published and official Blood packages")
+    add_flag(mut s, c_search, "zero-cap", "", "Only show packages declaring zero direct capabilities", false)
+    add_flag(mut s, c_search, "verified", "", "Only show sandbox-verified packages", false)
+    add_opt(mut s, c_search, OptDef { long: "limit", value_name: "N", help: "Max results per page (1..=100, default: 25)" })
+    add_opt(mut s, c_search, OptDef { long: "cursor", value_name: "OFFSET", help: "Pagination cursor offset" })
+    add_pos(mut s, c_search, "QUERY", "Optional search terms", "none", [])
+
+    // info
+    let c_info = cli.sub(mut s, cli.ROOT_CMD, "info", "Inspect scorecard, permissions, deps, compat matrix, and API signatures")
+    add_pos(mut s, c_info, "PKG", "Canonical <scope>.<pkg>[@ver] or official Blood package", "none", [])
+
+    // yank
+    let c_yank = cli.sub(mut s, cli.ROOT_CMD, "yank", "Emergency incident yank of one exact published version (<pkg>@<ver>)")
+    add_opt(mut s, c_yank, OptDef { long: "reason", value_name: "TEXT", help: "Advisory reason for yanking" })
+    add_opt(mut s, c_yank, OptDef { long: "key", value_name: "PATH", help: "SSH private key path (defaults to ssh-agent)", complete: "files" })
+    add_opt(mut s, c_yank, OptDef { long: "principal", value_name: "EMAIL", help: "SSHSIG signing principal (defaults to <scope>@bloodpool.dev)" })
+    add_flag(mut s, c_yank, "dry-run", "", "Validate yank request without mutating registry", false)
+    add_pos(mut s, c_yank, "PKG@VER", "Exact canonical <scope>.<pkg>@<ver> release", "none", [])
+
+    // rename
+    let c_rename = cli.sub(mut s, cli.ROOT_CMD, "rename", "Safely rename a package to canonical <scope>.<pkg> with compiler verification")
+    add_opt(mut s, c_rename, OptDef { long: "name", short: "n", value_name: "SCOPE.PKG", help: "Target canonical two-segment package name (required)" })
+    add_opt(mut s, c_rename, OptDef { long: "from", value_name: "OLD_NAME", help: "Override detected source package name" })
+    add_flag(mut s, c_rename, "dry-run", "", "Preview planned edits without modifying files", false)
+    add_pos(mut s, c_rename, "DIR", "Local package directory (default: .)", "dirs", [])
+
+    // publish (default action + check + status)
+    let c_pub = cli.sub(mut s, cli.ROOT_CMD, "publish", "Preflight, sign, and publish a release (subcommands: check, status)")
+    let c_pub_def = cli.default_sub(mut s, c_pub, "Preflight, sign, and publish a release")
+    add_opt(mut s, c_pub_def, OptDef { long: "tag", value_name: "TAG", help: "Git release tag to publish" })
+    add_opt(mut s, c_pub_def, OptDef { long: "key", value_name: "PATH", help: "SSH private key path (defaults to ssh-agent)", complete: "files" })
+    add_opt(mut s, c_pub_def, OptDef { long: "principal", value_name: "EMAIL", help: "SSHSIG signing principal (defaults to <scope>@bloodpool.dev)" })
+    add_flag(mut s, c_pub_def, "dry-run", "", "Run full local preflight & tag checks without uploading", false)
+    add_pos(mut s, c_pub_def, "DIR", "Local package directory (default: .)", "dirs", [])
+
+    let c_pub_chk = cli.sub(mut s, c_pub, "check", "Run full static + isolated external consumer publish-readiness check")
+    add_opt(mut s, c_pub_chk, OptDef { long: "name", value_name: "PKG_NAME", help: "Assert expected Package.name matches manifest" })
+    add_opt(mut s, c_pub_chk, OptDef { long: "tag", value_name: "TAG", help: "Tag or commit SHA for remote HTTPS Git URLs" })
+    add_opt(mut s, c_pub_chk, OptDef { long: "path", value_name: "SUBPATH", help: "Confined monorepo subdirectory", complete: "dirs" })
+    add_flag(mut s, c_pub_chk, "allow-legacy-name", "", "Downgrade single-segment Package.name error to warning", false)
+    add_flag(mut s, c_pub_chk, "skip-external", "", "Skip isolated external consumer fetch & check", false)
+    add_flag(mut s, c_pub_chk, "run-tests", "", "Also run `blood test` locally (executes package test code)", false)
+    add_pos(mut s, c_pub_chk, "TARGET", "Local directory (default: .) or remote VCS spec", "", [])
+
+    let c_pub_st = cli.sub(mut s, c_pub, "status", "Check multi-arch verification progress & diagnostics for a release")
+    add_pos(mut s, c_pub_st, "PKG@VER", "Published <scope>.<pkg>@<ver> (default: ./package.blood)", "none", [])
+
+    // name
+    let c_name = cli.sub(mut s, cli.ROOT_CMD, "name", "Package naming utilities (subcommand: check)")
+    let c_name_chk = cli.sub(mut s, c_name, "check", "Validate syntax, official catalog, reserved roots & scope normalization")
+    add_opt(mut s, c_name_chk, OptDef { long: "github-handle", value_name: "HANDLE", help: "Also normalize a GitHub handle to a Bloodpool scope" })
+    add_pos(mut s, c_name_chk, "CANDIDATE", "Candidate package name", "none", [])
+
+    // auth
+    let c_auth = cli.sub(mut s, cli.ROOT_CMD, "auth", "Manage scope authentication, SSH keys, linked VCS accounts & CI OIDC policies")
+    let _ = cli.sub(mut s, c_auth, "login", "Authenticate with Bloodpool via browser OAuth")
+    let _ = cli.sub(mut s, c_auth, "logout", "Clear stored local authentication credentials")
+    let _ = cli.sub(mut s, c_auth, "status", "Show current authenticated scope and active methods")
+
+    let c_auth_key = cli.sub(mut s, c_auth, "key", "Manage SSHSIG Ed25519 signing keys (list | add | revoke)")
+    let _ = cli.sub(mut s, c_auth_key, "list", "List active SSHSIG keys")
+    let c_auth_key_add = cli.sub(mut s, c_auth_key, "add", "Register an SSHSIG public key")
+    add_opt(mut s, c_auth_key_add, OptDef { long: "principal", value_name: "EMAIL", help: "SSHSIG signing principal (defaults to <scope>@bloodpool.dev)" })
+    add_pos(mut s, c_auth_key_add, "PUBKEY_PATH", "Path to Ed25519 .pub key file", "files", [])
+    let c_auth_key_rev = cli.sub(mut s, c_auth_key, "revoke", "Revoke an SSHSIG key by ID")
+    add_pos(mut s, c_auth_key_rev, "KEY_ID", "Numeric SSHSIG key ID", "none", [])
+
+    let c_auth_vcs = cli.sub(mut s, c_auth, "vcs", "Manage linked GitHub/GitLab/Codeberg accounts (list | link | unlink | visibility)")
+    let _ = cli.sub(mut s, c_auth_vcs, "list", "List linked VCS accounts")
+    let c_auth_vcs_link = cli.sub(mut s, c_auth_vcs, "link", "Link a new VCS account via OAuth + PKCE")
+    add_pos(mut s, c_auth_vcs_link, "PROVIDER", "VCS provider (e.g. github)", "", ["github"])
+    let c_auth_vcs_unlink = cli.sub(mut s, c_auth_vcs, "unlink", "Irreversibly revoke a linked VCS account (revokes active sessions, cascades revocation of that owner's OIDC policies, and permanently blocks that VCS subject from re-linking)")
+    add_pos(mut s, c_auth_vcs_unlink, "ACCOUNT_ID", "Numeric VCS account ID", "none", [])
+    let c_auth_vcs_vis = cli.sub(mut s, c_auth_vcs, "visibility", "Toggle public display of a linked VCS account")
+    add_pos(mut s, c_auth_vcs_vis, "ARGS", "<account-id> <public|private>", "", ["public", "private"])
+
+    let c_auth_oidc = cli.sub(mut s, c_auth, "oidc", "Manage per-package CI OIDC trusted-publisher policies (list | add | revoke)")
+    let c_auth_oidc_list = cli.sub(mut s, c_auth_oidc, "list", "List active OIDC policies")
+    add_opt(mut s, c_auth_oidc_list, OptDef { long: "package", value_name: "PKG", help: "Filter by package slug or <scope>.<pkg>" })
+    let c_auth_oidc_add = cli.sub(mut s, c_auth_oidc, "add", "Bind a repository workflow OIDC policy to one package")
+    add_opt(mut s, c_auth_oidc_add, OptDef { long: "operation", value_name: "OP", help: "Authorized operation: `publish` (default) or `yank`", complete: "", choices: ["publish", "yank"] })
+    add_opt(mut s, c_auth_oidc_add, OptDef { long: "vcs-origin", value_name: "URL", help: "Canonical HTTPS VCS origin (default: https://github.com)" })
+    add_opt(mut s, c_auth_oidc_add, OptDef { long: "owner-id", value_name: "ID", help: "Immutable numeric GitHub owner/org ID linked to your scope" })
+    add_opt(mut s, c_auth_oidc_add, OptDef { long: "repo-id", value_name: "ID", help: "Immutable numeric GitHub repository ID" })
+    add_opt(mut s, c_auth_oidc_add, OptDef { long: "workflow", value_name: "PATH", help: "GitHub Actions workflow path (e.g. .github/workflows/publish.yml)", complete: "files" })
+    add_opt(mut s, c_auth_oidc_add, OptDef { long: "ref-prefix", value_name: "REF", help: "Allowed Git ref prefix (default: refs/tags/)" })
+    add_pos(mut s, c_auth_oidc_add, "PKG", "Unversioned canonical <scope>.<pkg> package name", "none", [])
+    let c_auth_oidc_rev = cli.sub(mut s, c_auth_oidc, "revoke", "Revoke an OIDC policy by ID")
+    add_pos(mut s, c_auth_oidc_rev, "POLICY_ID", "Numeric OIDC policy ID", "none", [])
+
+    // completions
+    let c_comp = cli.sub(mut s, cli.ROOT_CMD, "completions", "Generate shell completion script (bash, zsh, or fish)")
+    add_opt(mut s, c_comp, OptDef { long: "name", value_name: "BIN", help: "Command name to complete (default: bloodpool; pass `bp` for alias)", complete: "", choices: ["bloodpool", "bp"] })
+    add_pos(mut s, c_comp, "SHELL", "Target shell: bash, zsh, or fish", "", ["bash", "zsh", "fish"])
+
+    BuiltCliSpec { spec: s, root_def }
+}
+
+pub fn build_bloodpool_cli_spec() -> cli.Spec {
+    build_bloodpool_cli_spec_inner("bloodpool").spec
+}
+
+priv fn usage_err(code: str, message: str, hint: str, json: bool) -> CliCommand {
+    CliCommand.UsageError { code: code.clone(), message: message.clone(), hint: hint.clone(), json }
+}
+
+priv fn is_value_taking_opt_token(tok: str) -> bool {
+    if tok.starts_with("-") && !tok.starts_with("--") && tok.len() >= 2u64 && tok.byte(tok.len() - 1u64) == 'n' {
+        return true
+    }
+    tok == "--registry" || tok == "--name" || tok == "--from" || tok == "--tag"
+        || tok == "--rev" || tok == "--path" || tok == "--version" || tok == "--hash"
+        || tok == "--caps" || tok == "--allow-callback" || tok == "--limit" || tok == "--cursor"
+        || tok == "--reason" || tok == "--key" || tok == "--principal" || tok == "--github-handle"
+        || tok == "--package" || tok == "--operation" || tok == "--vcs-origin" || tok == "--owner-id"
+        || tok == "--repo-id" || tok == "--workflow" || tok == "--ref-prefix" || tok == "--completions"
+}
+
+/// Normalizes 3-way `help` subcommand syntax (`help <cmd...>`, `<cmd...> help`) before `--` into
+/// `--help` so `std/cli` renders help for the exact deepest subcommand, while preserving `--json`
+/// and never touching `"help"` after `--` or when supplied as an option value (e.g. `--reason help`).
+priv fn normalize_help_argv(args: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let saw_help_word = false
+    let after_dd = false
+    let expect_val = false
+    let dd_idx: Option<u64> = Option.None
+    for i in 0u64..args.len() {
+        let tok = args[i]
+        if after_dd {
+            out.push(tok.clone())
+            continue
+        }
+        if expect_val {
+            out.push(tok.clone())
+            expect_val = false
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            dd_idx = Option.Some(out.len())
+            out.push(tok.clone())
+            continue
+        }
+        if tok == "help" {
+            saw_help_word = true
+            continue
+        }
+        if is_value_taking_opt_token(tok) {
+            expect_val = true
+        }
+        out.push(tok.clone())
+    }
+    if saw_help_word {
+        match dd_idx {
+            Option.Some(di) => {
+                let rebuilt: Vec<str> = []
+                for k in 0u64..di { rebuilt.push(out[k].clone()) }
+                rebuilt.push("--help")
+                for k in di..out.len() { rebuilt.push(out[k].clone()) }
+                return rebuilt
+            }
+            Option.None => {
+                out.push("--help")
+            }
+        }
+    }
+    out
+}
+
+priv fn scan_json_requested(spec: cli.Spec, args: [str]) -> bool {
+    let hits = cli.prescan(spec, args)
+    for h in hits {
+        if spec.field(h.arg) == "json" {
+            return true
+        }
+    }
+    let expect_val = false
+    for tok in args {
+        if expect_val {
+            expect_val = false
+            continue
+        }
+        if tok == "--" { break }
+        if tok == "--json" { return true }
+        if is_value_taking_opt_token(tok) {
+            expect_val = true
+        }
+    }
+    false
+}
+
+priv fn derive_subcommand_path(spec: cli.Spec, args: [str]) -> Vec<str> {
+    let path: Vec<str> = []
+    let cur = cli.ROOT_CMD
+    let expect_val = false
+    for tok in args {
+        if expect_val {
+            expect_val = false
+            continue
+        }
+        if tok == "--" { break }
+        if tok.starts_with("-") {
+            if is_value_taking_opt_token(tok) { expect_val = true }
+            continue
+        }
+        if spec.find_child(cur, tok) is Option.Some(child) {
+            path.push(spec.command_name(child).to_owned())
+            cur = child
+        } else {
+            break
+        }
+    }
+    path
+}
+
+priv fn levenshtein_short(a: str, b: str) -> u64 {
+    let m = a.len()
+    let n = b.len()
+    if m == 0u64 { return n }
+    if n == 0u64 { return m }
+    if m > 32u64 || n > 32u64 { return 99u64 }
+    let prev: Vec<u64> = []
+    let curr: Vec<u64> = []
+    for j in 0u64..(n + 1u64) { prev.push(j); curr.push(0u64) }
+    for i in 0u64..m {
+        curr[0u64] = i + 1u64
+        let ai = a.byte(i)
+        for j in 0u64..n {
+            let cost: u64 = if ai == b.byte(j) { 0u64 } else { 1u64 }
+            let del = prev[j + 1u64] + 1u64
+            let ins = curr[j] + 1u64
+            let sub = prev[j] + cost
+            let best = if del < ins { del } else { ins }
+            curr[j + 1u64] = if sub < best { sub } else { best }
+        }
+        for j in 0u64..(n + 1u64) { prev[j] = curr[j] }
+    }
+    prev[n]
+}
+
+priv fn looks_like_explicit_target_cli(tok: str) -> bool {
+    tok == "." || tok == ".." || tok.starts_with("./") || tok.starts_with("../") || tok.starts_with("/")
+        || tok.starts_with(".\\") || tok.starts_with("..\\") || tok.contains("://") || tok.contains(":") || tok.contains(".")
+}
+
+priv fn shell_name(sh: cli.Shell) -> str {
+    match sh {
+        cli.Shell.Bash => "bash"
+        cli.Shell.Zsh => "zsh"
+        cli.Shell.Fish => "fish"
+    }
+}
+
+priv fn parse_shell_cli(raw: str) -> Option<cli.Shell> {
+    if raw == "bash" { Option.Some(cli.Shell.Bash) }
+    else if raw == "zsh" { Option.Some(cli.Shell.Zsh) }
+    else if raw == "fish" { Option.Some(cli.Shell.Fish) }
+    else { Option.None }
+}
+
+priv fn parse_completions_cmd(parsed: MatchedCmd, global: GlobalCliOpts) -> CliCommand {
+    if parsed.positionals.len() != 1u64 {
+        return usage_err(
+            "invalid_arguments",
+            "`bloodpool completions` requires exactly one shell name (`bash`, `zsh`, or `fish`)",
+            "run `bloodpool completions zsh` (or `bash` / `fish`)",
+            global.json,
+        )
+    }
+    let sh_raw = parsed.positionals[0u64].trim()
+    let Option.Some(sh) = parse_shell_cli(sh_raw) else {
+        return usage_err(
+            "invalid_shell",
+            "unsupported shell '${sh_raw}' (expected `bash`, `zsh`, or `fish`)",
+            "run `bloodpool completions bash`, `zsh`, or `fish`",
+            global.json,
+        )
+    }
+    let bin_name = (parsed.flag_value("name") ?? "bloodpool").trim()
+    if bin_name != "bloodpool" && bin_name != "bp" {
+        return usage_err(
+            "invalid_name",
+            "invalid `--name` '${bin_name}' (expected `bloodpool` or `bp`)",
+            "omit `--name` for `bloodpool` or pass `--name bp` for the short alias",
+            global.json,
+        )
+    }
+    let built = build_bloodpool_cli_spec_inner(bin_name)
+    let script = cli.complete(built.spec, sh)
+    CliCommand.Completions {
+        shell: sh_raw,
+        bin_name,
+        text: script,
+        json: global.json,
+    }
+}
+
+/// Parses CLI argv (WITHOUT `argv[0]`) using official Blood `std/cli` + universal `bloodpool.core.parse_target`.
+pub fn parse_cli_args(args: [str]) -> CliCommand {
+    let built = build_bloodpool_cli_spec_inner("bloodpool")
+    let spec = built.spec
+    let root_def = built.root_def
+    if args.len() == 0u64 {
+        let help_txt = cli.help(spec, cli.ROOT_CMD, cli.HelpLevel.Long)
+        return CliCommand.Help { path: [], text: help_txt, json: false }
+    }
+
+    let norm_args = normalize_help_argv(args)
+    let json_pre = scan_json_requested(spec, norm_args.view_of())
+    let spec_err = spec.clone()
+
+    let m = try { cli.matches(move spec, norm_args)? } catch {
+        u => {
+            return match u.kind {
+                cli.UsageKind.Help { .. } => {
+                    let hpath = derive_subcommand_path(spec_err, norm_args.view_of())
+                    CliCommand.Help { path: hpath, text: u.message, json: json_pre }
+                }
+                cli.UsageKind.Version => CliCommand.Version { json: json_pre }
+                cli.UsageKind.Completion { shell } => CliCommand.Completions {
+                    shell: shell_name(shell),
+                    bin_name: "bloodpool",
+                    text: u.message,
+                    json: json_pre,
+                }
+                cli.UsageKind.Error { err } => match err {
+                    cli.ParseError.MissingSubcommand { cmd } => {
+                        let hpath = derive_subcommand_path(spec_err, norm_args.view_of())
+                        CliCommand.Help { path: hpath, text: cli.help(spec_err, cmd, cli.HelpLevel.Long), json: json_pre }
+                    }
+                    cli.ParseError.UnknownFlag { flag, suggestion, .. } => {
+                        let hint = match suggestion {
+                            Option.Some(sg) => "did you mean `${sg}`?"
+                            Option.None => "run `bloodpool help` or pass `--help` for valid options"
+                        }
+                        usage_err("unknown_flag", "unknown option '${flag}'", hint, json_pre)
+                    }
+                    cli.ParseError.UnknownSubcommand { name, suggestion, .. } => {
+                        let hint = match suggestion {
+                            Option.Some(sg) => "did you mean `${sg}`?"
+                            Option.None => "run `bloodpool help` to see available commands"
+                        }
+                        usage_err("unknown_command", "unknown command '${name}'", hint, json_pre)
+                    }
+                    cli.ParseError.UnexpectedArgument { cmd, token, .. } => {
+                        if cmd == cli.ROOT_CMD || cmd == root_def {
+                            let root_cmds: [str; 9] = ["add", "search", "info", "yank", "rename", "publish", "name", "auth", "completions"]
+                            let best_name = ""
+                            let best_dist: u64 = 3u64
+                            for rc in root_cmds {
+                                let d = levenshtein_short(token, rc)
+                                if d < best_dist {
+                                    best_dist = d
+                                    best_name = rc.clone()
+                                }
+                            }
+                            let hint = if best_name.len() > 0u64 {
+                                "did you mean `${best_name}`?"
+                            } else {
+                                "run `bloodpool help` to see available commands"
+                            }
+                            usage_err("unknown_command", "unknown command '${token}'", hint, json_pre)
+                        } else {
+                            usage_err("extra_arguments", "unexpected argument '${token}'", "pass `--help` to see valid usage", json_pre)
+                        }
+                    }
+                    cli.ParseError.UnexpectedValue { flag, .. } => {
+                        usage_err("unexpected_flag_value", "boolean flag '${flag}' does not accept a value", "use `${flag}` without `=...`", json_pre)
+                    }
+                    cli.ParseError.MissingValue { flag, .. } => {
+                        usage_err("missing_flag_value", "option '${flag}' requires a value", "pass `${flag} <value>` or `${flag}=<value>`", json_pre)
+                    }
+                    cli.ParseError.Duplicate { flag, .. } => {
+                        usage_err("duplicate_flag", "option '${flag}' may only be specified once", "remove the duplicate `${flag}` flag", json_pre)
+                    }
+                    _ => usage_err("invalid_arguments", u.message, "pass `--help` for valid usage", json_pre)
+                }
+            }
+        }
+    }
+
+    // Extract entered subcommand path from `cli.Matches`
+    let path: Vec<str> = []
+    let cur = cli.ROOT_CMD
+    while true {
+        let nxt = cli.chosen(m, cur)
+        if nxt == cur { break }
+        let nm = m.spec.command_name(nxt).to_owned()
+        if nm.len() > 0u64 { path.push(nm) }
+        cur = nxt
+    }
+
+    // Reject root-local `--version` / `-V` combined with any subcommand (e.g. `bloodpool --version add csv`)
+    if path.len() > 0u64 && cli.count_hits(m, root_def, "version") > 0u64 {
+        return usage_err(
+            "unknown_flag",
+            "option '--version' is not valid before subcommand '${path[0u64]}'",
+            "remove `--version` or run `bloodpool help ${path[0u64]}` for valid options",
+            json_pre,
+        )
+    }
+
+    // Flatten matched flags and positionals cleanly in argv order
+    let flags: Vec<MatchedFlag> = []
+    let positionals: Vec<str> = []
+    for h in m.hits {
+        let fname = m.spec.field(h.arg).to_owned()
+        if fname == "args" {
+            positionals.push(match h.text { Option.Some(t) => t.clone(), Option.None => "" })
+        } else {
+            flags.push(MatchedFlag {
+                name: fname,
+                value: match h.text { Option.Some(t) => t.clone(), Option.None => "true" },
+            })
+        }
+    }
+    let parsed = MatchedCmd { path, flags, positionals }
+
+    let json = parsed.has_flag("json")
+    let quiet = parsed.has_flag("quiet")
+    let verbose = parsed.has_flag("verbose")
+    let custom_reg = parsed.has_flag("registry")
+    let reg_raw = parsed.flag_value("registry") ?? DEFAULT_REGISTRY_ORIGIN
+    let Option.Some(registry) = validate_registry_origin(reg_raw) else {
+        let safe_raw = redact_url_for_error(reg_raw)
+        return usage_err(
+            "invalid_registry_url",
+            "invalid --registry '${safe_raw}': must be a public single-origin https:// hostname URL without userinfo, path, or IP literal",
+            "use e.g. `--registry https://bloodpool.dev`",
+            json,
+        )
+    }
+    let global = GlobalCliOpts { json, quiet, verbose, registry: registry.clone() }
+    let primary_auth = extract_authority_from_origin(registry)
+    let reg_hosts: Vec<str> = if custom_reg {
+        [primary_auth]
+    } else {
+        [primary_auth, "bloodpool.io"]
+    }
+
+    if parsed.path.len() == 0u64 {
+        if cli.count_hits(m, root_def, "version") > 0u64 {
+            return CliCommand.Version { json }
+        }
+        let help_txt = cli.help(m.spec, cli.ROOT_CMD, cli.HelpLevel.Long)
+        return CliCommand.Help { path: [], text: help_txt, json }
+    }
+
+    let top = parsed.path[0u64]
+    if top == "add" {
+        return parse_add_cmd(parsed, global, reg_hosts.view_of())
+    }
+    if top == "search" {
+        return parse_search_cmd(parsed, global)
+    }
+    if top == "info" {
+        return parse_info_cmd(parsed, global, reg_hosts.view_of())
+    }
+    if top == "yank" {
+        return parse_yank_cmd(parsed, global, reg_hosts.view_of())
+    }
+    if top == "rename" {
+        return parse_rename_cmd(parsed, global, reg_hosts.view_of())
+    }
+    if top == "publish" {
+        return parse_publish_cmd(parsed, global, reg_hosts.view_of())
+    }
+    if top == "name" {
+        return parse_name_cmd(parsed, global)
+    }
+    if top == "auth" {
+        return parse_auth_cmd(parsed, global, reg_hosts.view_of())
+    }
+    if top == "completions" {
+        return parse_completions_cmd(parsed, global)
+    }
+    usage_err("unknown_command", "unknown command '${top}'", "run `bloodpool help` for available commands", json)
+}
+
+priv fn parse_add_cmd(
+    parsed: MatchedCmd,
+    global: GlobalCliOpts,
+    reg_hosts: [str],
+) -> CliCommand {
+    if parsed.positionals.len() == 0u64 {
+        return usage_err(
+            "missing_target",
+            "missing required <target> for `bloodpool add`",
+            "pass `<scope>.<pkg>`, `csv`, `./local-dir`, or `github:owner/repo@tag`",
+            global.json,
+        )
+    }
+    if parsed.positionals.len() > 1u64 {
+        return usage_err(
+            "extra_arguments",
+            "unexpected extra positional argument '${parsed.positionals[1u64]}'",
+            "pass one target per `bloodpool add` invocation",
+            global.json,
+        )
+    }
+    let raw_target = parsed.positionals[0u64].clone()
+    let target_parsed = bloodpool.core.parse_target(raw_target, reg_hosts)
+    match target_parsed {
+        bloodpool.core.ParsedTarget.Ambiguous { code, message, hint, .. } => {
+            return usage_err(code, message, hint, global.json)
+        }
+        _ => ()
+    }
+
+    let name = parsed.flag_value("name") ?? ""
+    let tag = parsed.flag_value("tag") ?? ""
+    let rev = parsed.flag_value("rev") ?? ""
+    let subpath = parsed.flag_value("path") ?? ""
+    let version_floor = parsed.flag_value("version") ?? ""
+    let expected_hash = parsed.flag_value("hash") ?? ""
+    let raw_caps = parsed.flag_values("caps")
+    let allow_ffi = parsed.has_flag("allow-ffi")
+    let allow_callbacks = parsed.flag_values("allow-callback")
+    let allow_recent = parsed.has_flag("allow-recent")
+    let allow_insecure_http = parsed.has_flag("allow-insecure-http")
+    let is_test = parsed.has_flag("test")
+    let dry_run = parsed.has_flag("dry-run")
+
+    // Validate option formats
+    if parsed.has_flag("name") && !is_safe_pkg_override_name(name) {
+        return usage_err("invalid_name", "invalid `--name` '${name}'", "use lowercase Blood package segments such as `bluet.fletcher4`", global.json)
+    }
+    if parsed.has_flag("tag") && parsed.has_flag("rev") {
+        return usage_err("conflicting_flags", "cannot pass both `--tag` and `--rev`", "specify either `--tag <tag>` or `--rev <commit-sha>`", global.json)
+    }
+    if parsed.has_flag("tag") && !is_valid_git_ref_cli(tag) {
+        return usage_err("invalid_tag", "invalid Git tag '${tag}'", "pass a valid Git tag name without spaces or control chars", global.json)
+    }
+    if parsed.has_flag("rev") && !is_commit_sha(rev) {
+        return usage_err("invalid_rev", "invalid `--rev` '${rev}' (expected 40- or 64-character hex commit SHA)", "pass a full Git commit SHA", global.json)
+    }
+    if parsed.has_flag("version") && !bloodpool.core.is_valid_semver(version_floor) {
+        return usage_err("invalid_semver", "invalid `--version` value '${version_floor}'", "expected strict SemVer 2.0.0 such as `0.1.0`", global.json)
+    }
+    if parsed.has_flag("hash") && !is_valid_lowercase_blake3(expected_hash) {
+        return usage_err("invalid_hash", "invalid `--hash` value '${expected_hash}'", "expected lowercase `blake3:<64-hex>`", global.json)
+    }
+    if parsed.has_flag("path") && !is_confined_rel_subpath(subpath) {
+        return usage_err("invalid_subpath", "invalid `--path` '${subpath}': must be a confined relative subdirectory without `..`, control chars, or leading `/`", "use e.g. `--path pkg/core`", global.json)
+    }
+
+    // Parse repeatable AND comma-separated `--caps Clock,Fs,Net` into deduplicated capability identifiers!
+    let caps: Vec<str> = []
+    for raw_c in raw_caps {
+        if raw_c.len() == 0u64 {
+            return usage_err("invalid_cap", "empty `--caps` value", "pass a valid Blood capability identifier such as `Net` or `Clock,Fs`", global.json)
+        }
+        for part in raw_c.split(",") {
+            let trimmed = part.trim()
+            if !is_valid_cap_ident(trimmed) {
+                return usage_err(
+                    "invalid_cap",
+                    "invalid capability identifier '${trimmed}' in `--caps`",
+                    "pass valid Blood capability identifiers such as `Net` or `Clock,Fs`",
+                    global.json,
+                )
+            }
+            let dup = for existing in caps { if existing == trimmed { break true } } else { false }
+            if !dup { caps.push(trimmed) }
+        }
+    }
+
+    if allow_callbacks.len() > 0u64 && !allow_ffi {
+        return usage_err("callbacks_require_ffi", "`--allow-callback` requires `--allow-ffi`", "pass `--allow-ffi` alongside `--allow-callback`", global.json)
+    }
+    for cb in allow_callbacks {
+        if !is_valid_cli_ident(cb) {
+            return usage_err("invalid_callback", "invalid `--allow-callback` identifier '${cb}'", "pass a valid Blood callback identifier", global.json)
+        }
+    }
+
+    // Target-specific option compatibility checks (never silently ignore mismatched flags!)
+    match target_parsed {
+        bloodpool.core.ParsedTarget.OfficialBloodPkg { .. } => {
+            if parsed.has_flag("name") || parsed.has_flag("tag") || parsed.has_flag("rev") || parsed.has_flag("path") || parsed.has_flag("version") || parsed.has_flag("hash") || allow_recent || allow_insecure_http {
+                return usage_err(
+                    "unsupported_flag_for_target",
+                    "official `.Blood` package targets do not accept `--name`, `--tag`, `--rev`, `--path`, `--version`, `--hash`, `--allow-recent`, or `--allow-insecure-http`",
+                    "run `bloodpool add ${raw_target}` (plus explicit `--caps` / `--allow-ffi` if required)",
+                    global.json,
+                )
+            }
+        }
+        bloodpool.core.ParsedTarget.LocalPath { .. } => {
+            if parsed.has_flag("tag") || parsed.has_flag("rev") || parsed.has_flag("path") || parsed.has_flag("version") || parsed.has_flag("hash") || allow_recent || allow_insecure_http {
+                return usage_err(
+                    "unsupported_flag_for_target",
+                    "local path targets do not accept `--tag`, `--rev`, `--path`, `--version`, `--hash`, `--allow-recent`, or `--allow-insecure-http`",
+                    "pass the subdirectory path directly (e.g. `bloodpool add ./repo/pkg`)",
+                    global.json,
+                )
+            }
+        }
+        bloodpool.core.ParsedTarget.RegistryPkg { blood_name, version, .. } => {
+            if parsed.has_flag("tag") || parsed.has_flag("rev") || parsed.has_flag("path") || allow_insecure_http {
+                return usage_err(
+                    "unsupported_flag_for_target",
+                    "registry package targets do not accept `--tag`, `--rev`, `--path`, or `--allow-insecure-http`",
+                    "pin a version via `<scope>.<pkg>@<ver>`",
+                    global.json,
+                )
+            }
+            if allow_recent && (version is Option.None) {
+                return usage_err(
+                    "allow_recent_requires_version",
+                    "`--allow-recent` must be paired with an exact pinned version `<scope>.<pkg>@<ver>`",
+                    "run `bloodpool add ${blood_name}@<version> --allow-recent`",
+                    global.json,
+                )
+            }
+        }
+        bloodpool.core.ParsedTarget.RemoteVcs { ref_name, is_insecure_http, .. } => {
+            if allow_recent {
+                return usage_err(
+                    "unsupported_flag_for_target",
+                    "`--allow-recent` only applies to pinned registry packages (`<scope>.<pkg>@<ver>`)",
+                    "remove `--allow-recent` for direct Git targets",
+                    global.json,
+                )
+            }
+            if ref_name.len() > 0u64 && (parsed.has_flag("tag") || parsed.has_flag("rev")) {
+                return usage_err(
+                    "conflicting_flags",
+                    "target '${raw_target}' already specifies `@${ref_name}`; cannot combine with `--tag` or `--rev`",
+                    "either keep `@${ref_name}` on the target OR omit `@...` and pass `--tag`/`--rev`",
+                    global.json,
+                )
+            }
+            let eff_ref = if rev.len() > 0u64 { rev.clone() } else if tag.len() > 0u64 { tag.clone() } else { ref_name.clone() }
+            if eff_ref.len() == 0u64 {
+                return usage_err(
+                    "missing_ref",
+                    "remote Git target '${raw_target}' must pin a tag or commit SHA",
+                    "append `@v0.1.0`, or pass `--tag v0.1.0` / `--rev <40-hex-sha>`",
+                    global.json,
+                )
+            }
+            if is_insecure_http {
+                if !allow_insecure_http || !is_commit_sha(eff_ref) || !is_valid_lowercase_blake3(expected_hash) {
+                    return usage_err(
+                        "insecure_http_forbidden",
+                        "plain `http://` Git sources are forbidden unless `--allow-insecure-http` is paired with a full commit SHA (`--rev` or `@<sha>`) AND `--hash blake3:<64-hex>`",
+                        "switch to `https://` or pass `--allow-insecure-http --rev <40-hex-sha> --hash blake3:<64-hex>`",
+                        global.json,
+                    )
+                }
+            }
+        }
+        _ => ()
+    }
+
+    CliCommand.Add {
+        args: AddArgs {
+            spec: raw_target,
+            target_parsed,
+            name, tag, rev, subpath, version_floor, expected_hash,
+            caps, allow_ffi, allow_callbacks, allow_recent, allow_insecure_http,
+            is_test, dry_run, global: global.clone(),
+        }
+    }
+}
+
+priv fn parse_search_cmd(parsed: MatchedCmd, global: GlobalCliOpts) -> CliCommand {
+    let query = std.text.join(parsed.positionals, " ").trim()
+    if query.len() > 256u64 {
+        return usage_err("query_too_long", "search query exceeds 256 bytes", "shorten the search query", global.json)
+    }
+    let lim: i64 = match parsed.flag_value("limit") {
+        Option.None => 25i64
+        Option.Some(s) => match parse_nonneg_i64_cli(s) {
+            Option.Some(n) if n >= 1i64 && n <= 100i64 => n
+            _ => return usage_err("invalid_limit", "invalid `--limit` '${s}' (expected integer 1..=100)", "use e.g. `--limit 25`", global.json)
+        }
+    }
+    let cur: i64 = match parsed.flag_value("cursor") {
+        Option.None => 0i64
+        Option.Some(s) => match parse_nonneg_i64_cli(s) {
+            Option.Some(n) => n
+            Option.None => return usage_err("invalid_cursor", "invalid `--cursor` '${s}' (expected non-negative integer)", "pass the `next_cursor` returned by the previous search page", global.json)
+        }
+    }
+    CliCommand.Search {
+        args: SearchCliArgs {
+            query,
+            zero_cap: parsed.has_flag("zero-cap"),
+            verified: parsed.has_flag("verified"),
+            limit: lim,
+            cursor: cur,
+            global: global.clone(),
+        }
+    }
+}
+
+priv fn parse_info_cmd(
+    parsed: MatchedCmd,
+    global: GlobalCliOpts,
+    reg_hosts: [str],
+) -> CliCommand {
+    if parsed.positionals.len() != 1u64 {
+        return usage_err("missing_target", "`bloodpool info` requires exactly one `<pkg>[@ver]` target", "e.g. `bloodpool info bluet.fletcher4` or `bloodpool info csv`", global.json)
+    }
+    let raw = parsed.positionals[0u64].clone()
+    let tp = bloodpool.core.parse_target(raw, reg_hosts)
+    match tp {
+        bloodpool.core.ParsedTarget.RegistryPkg { .. } => CliCommand.Info { args: InfoCliArgs { spec: raw, target_parsed: tp, global: global.clone() } }
+        bloodpool.core.ParsedTarget.OfficialBloodPkg { .. } => CliCommand.Info { args: InfoCliArgs { spec: raw, target_parsed: tp, global: global.clone() } }
+        bloodpool.core.ParsedTarget.Ambiguous { code, message, hint, .. } => usage_err(code, message, hint, global.json)
+        _ => usage_err("unsupported_target", "`bloodpool info` only accepts a published `<scope>.<pkg>[@ver]` or official `.Blood` package name", "e.g. `bloodpool info bluet.fletcher4` or `bloodpool info csv`", global.json)
+    }
+}
+
+priv fn parse_yank_cmd(
+    parsed: MatchedCmd,
+    global: GlobalCliOpts,
+    reg_hosts: [str],
+) -> CliCommand {
+    if parsed.positionals.len() != 1u64 {
+        return usage_err("missing_target", "`bloodpool yank` requires exactly one `<pkg>@<ver>` target", "e.g. `bloodpool yank bluet.fletcher4@0.1.0 --reason \"security advisory\"`", global.json)
+    }
+    let reason = (parsed.flag_value("reason") ?? "").trim()
+    if reason.len() > 512u64 {
+        return usage_err("reason_too_long", "`--reason` exceeds 512 bytes", "keep the yank advisory concise", global.json)
+    }
+    let raw = parsed.positionals[0u64].clone()
+    let key_val = (parsed.flag_value("key") ?? "").trim()
+    if parsed.has_flag("key") && key_val.len() == 0u64 {
+        return usage_err("invalid_key_path", "`--key` value cannot be empty", "pass a valid SSH key path such as `--key ~/.ssh/id_ed25519` or omit `--key` to use ssh-agent", global.json)
+    }
+    match bloodpool.core.parse_target(raw, reg_hosts) {
+        bloodpool.core.ParsedTarget.RegistryPkg { blood_name, version: Option.Some(ver), .. } => {
+            CliCommand.Yank {
+                args: YankCliArgs {
+                    blood_name,
+                    version: ver,
+                    reason,
+                    key_path: key_val,
+                    principal: (parsed.flag_value("principal") ?? "").trim(),
+                    dry_run: parsed.has_flag("dry-run"),
+                    global: global.clone(),
+                }
+            }
+        }
+        bloodpool.core.ParsedTarget.RegistryPkg { blood_name, version: Option.None, .. } => {
+            usage_err(
+                "missing_version",
+                "`bloodpool yank` requires an explicit exact version `<scope>.<pkg>@<ver>` (never implicit latest)",
+                "run `bloodpool yank ${blood_name}@<version>`",
+                global.json,
+            )
+        }
+        bloodpool.core.ParsedTarget.Ambiguous { code, message, hint, .. } => usage_err(code, message, hint, global.json)
+        _ => usage_err("unsupported_target", "`bloodpool yank` only accepts a canonical `<scope>.<pkg>@<ver>` release", "e.g. `bloodpool yank bluet.fletcher4@0.1.0`", global.json)
+    }
+}
+
+priv fn parse_rename_cmd(
+    parsed: MatchedCmd,
+    global: GlobalCliOpts,
+    reg_hosts: [str],
+) -> CliCommand {
+    let Option.Some(new_name) = parsed.flag_value("name") else {
+        return usage_err("missing_name", "missing required `-n <scope>.<pkg>` / `--name <scope>.<pkg>` flag", "run `bloodpool rename -n <scope>.<pkg> [./path]`", global.json)
+    }
+    if !(bloodpool.core.validate_package_name(new_name) is .ValidTwoSegment { .. }) {
+        return usage_err(
+            "invalid_target_name",
+            "target name '${new_name}' is not a valid canonical two-segment `<scope>.<pkg>` package name",
+            "pass `-n <scope>.<pkg>` using lowercase ASCII words (e.g. `bloodpool rename -n alice.discord`)",
+            global.json,
+        )
+    }
+    if parsed.positionals.len() > 1u64 {
+        return usage_err("extra_arguments", "unexpected extra positional argument '${parsed.positionals[1u64]}'", "pass at most one local directory path (default: `.`)", global.json)
+    }
+    let raw_target = if parsed.positionals.len() == 1u64 { parsed.positionals[0u64].clone() } else { "." }
+    match bloodpool.core.parse_target(raw_target, reg_hosts) {
+        bloodpool.core.ParsedTarget.LocalPath { path } => {
+            CliCommand.Rename {
+                args: RenameArgs {
+                    target: path,
+                    from_name: parsed.flag_value("from") ?? "",
+                    new_name,
+                    dry_run: parsed.has_flag("dry-run"),
+                    global: global.clone(),
+                }
+            }
+        }
+        bloodpool.core.ParsedTarget.Ambiguous { code, message, hint, .. } => usage_err(code, message, hint, global.json)
+        _ => usage_err("unsupported_target", "`bloodpool rename` accepts a local filesystem path only (e.g. `.` or `./pkg/mylib`)", "pass `./path` or omit target to rename `.`", global.json)
+    }
+}
+
+priv fn parse_publish_cmd(
+    parsed: MatchedCmd,
+    global: GlobalCliOpts,
+    reg_hosts: [str],
+) -> CliCommand {
+    if parsed.path.len() >= 2u64 && parsed.path[1u64] == "check" {
+        if parsed.positionals.len() > 1u64 {
+            return usage_err("extra_arguments", "unexpected extra positional argument '${parsed.positionals[1u64]}'", "pass at most one local path or VCS spec", global.json)
+        }
+        let raw_target = if parsed.positionals.len() == 1u64 { parsed.positionals[0u64].clone() } else { "." }
+        let tp = bloodpool.core.parse_target(raw_target, reg_hosts)
+        let name = parsed.flag_value("name") ?? ""
+        if parsed.has_flag("name") && !is_safe_pkg_override_name(name) {
+            return usage_err("invalid_name", "invalid `--name` '${name}'", "use lowercase Blood package segments such as `bluet.fletcher4`", global.json)
+        }
+        let tag = parsed.flag_value("tag") ?? ""
+        if parsed.has_flag("tag") && !is_commit_sha(tag) && !is_valid_git_ref_cli(tag) {
+            return usage_err("invalid_tag", "invalid `--tag` '${tag}'", "pass a valid Git tag or full 40/64-char commit SHA", global.json)
+        }
+        let subpath = parsed.flag_value("path") ?? ""
+        if parsed.has_flag("path") && !is_confined_rel_subpath(subpath) {
+            return usage_err("invalid_subpath", "invalid `--path` '${subpath}': must be a confined relative subdirectory", "use e.g. `--path pkg/core`", global.json)
+        }
+        match tp {
+            bloodpool.core.ParsedTarget.LocalPath { .. } => {
+                if parsed.has_flag("tag") {
+                    return usage_err("unsupported_flag_for_target", "`--tag` is only valid for remote VCS targets in `bloodpool publish check`", "remove `--tag` when checking a local directory", global.json)
+                }
+            }
+            bloodpool.core.ParsedTarget.RemoteVcs { ref_name, is_insecure_http, .. } => {
+                if is_insecure_http {
+                    return usage_err("insecure_http_forbidden", "`bloodpool publish check` requires `https://` for remote VCS targets", "use an `https://` URL or `github:<owner>/<repo>@<tag>`", global.json)
+                }
+                if ref_name.len() > 0u64 && parsed.has_flag("tag") {
+                    return usage_err("conflicting_flags", "target '${raw_target}' already specifies `@${ref_name}`; cannot combine with `--tag`", "use either `@${ref_name}` or `--tag`, not both", global.json)
+                }
+                if ref_name.len() == 0u64 && tag.len() == 0u64 {
+                    return usage_err("missing_ref", "remote target '${raw_target}' has no pinned tag or commit SHA", "append `@v0.1.0` or pass `--tag v0.1.0`", global.json)
+                }
+            }
+            bloodpool.core.ParsedTarget.Ambiguous { code, message, hint, .. } => return usage_err(code, message, hint, global.json)
+            _ => return usage_err("unsupported_target", "`bloodpool publish check` accepts a local path (`./...`) or remote VCS spec (`github:owner/repo@tag`)", "omit target to check `.`", global.json)
+        }
+        return CliCommand.PublishCheck {
+            args: CheckPublishArgs {
+                target: raw_target,
+                target_parsed: tp,
+                name,
+                tag,
+                subpath,
+                allow_legacy_name: parsed.has_flag("allow-legacy-name"),
+                skip_external: parsed.has_flag("skip-external"),
+                run_tests: parsed.has_flag("run-tests"),
+                global: global.clone(),
+            }
+        }
+    }
+    if parsed.path.len() >= 2u64 && parsed.path[1u64] == "status" {
+        if parsed.positionals.len() > 1u64 {
+            return usage_err("extra_arguments", "unexpected extra positional argument '${parsed.positionals[1u64]}'", "pass at most one `<scope>.<pkg>@<ver>`", global.json)
+        }
+        if parsed.positionals.len() == 1u64 {
+            let raw = parsed.positionals[0u64].clone()
+            match bloodpool.core.parse_target(raw, reg_hosts) {
+                bloodpool.core.ParsedTarget.RegistryPkg { blood_name, version: Option.Some(_), .. } => {
+                    let _ = blood_name
+                    return CliCommand.PublishStatus { args: PublishStatusCliArgs { spec: Option.Some(raw), global: global.clone() } }
+                }
+                bloodpool.core.ParsedTarget.RegistryPkg { blood_name, version: Option.None, .. } => {
+                    return usage_err(
+                        "missing_version",
+                        "`bloodpool publish status <pkg>@<ver>` requires an explicit version when a target is supplied",
+                        "run `bloodpool publish status ${blood_name}@<version>` or omit the target inside a package directory",
+                        global.json,
+                    )
+                }
+                bloodpool.core.ParsedTarget.Ambiguous { code, message, hint, .. } => return usage_err(code, message, hint, global.json)
+                _ => return usage_err("unsupported_target", "`bloodpool publish status` accepts `<scope>.<pkg>@<ver>` or no target (defaults to `./package.blood`)", "e.g. `bloodpool publish status bluet.fletcher4@0.1.0`", global.json)
+            }
+        }
+        return CliCommand.PublishStatus { args: PublishStatusCliArgs { spec: Option.None, global: global.clone() } }
+    }
+
+    // Bare `bloodpool publish [options] [./path]` — accepts LocalPath only (default ".")
+    if parsed.positionals.len() > 1u64 {
+        return usage_err("extra_arguments", "unexpected extra positional argument '${parsed.positionals[1u64]}'", "pass a single local package path (default `.`) or use `bloodpool publish check`", global.json)
+    }
+    let tag = parsed.flag_value("tag") ?? ""
+    if parsed.has_flag("tag") && !is_valid_git_ref_cli(tag) {
+        return usage_err("invalid_tag", "invalid `--tag` '${tag}'", "pass a valid Git release tag such as `v0.1.0`", global.json)
+    }
+    let pub_key_val = (parsed.flag_value("key") ?? "").trim()
+    if parsed.has_flag("key") && pub_key_val.len() == 0u64 {
+        return usage_err("invalid_key_path", "`--key` value cannot be empty", "pass a valid SSH key path such as `--key ~/.ssh/id_ed25519` or omit `--key` to use ssh-agent", global.json)
+    }
+    let raw_target = if parsed.positionals.len() == 1u64 { parsed.positionals[0u64].clone() } else { "." }
+    if parsed.positionals.len() == 1u64 && !looks_like_explicit_target_cli(raw_target) {
+        let d_chk = levenshtein_short(raw_target, "check")
+        let d_st = levenshtein_short(raw_target, "status")
+        let hint = if d_chk <= 2u64 && d_chk <= d_st {
+            "did you mean `check`? (or pass `./${raw_target}` for a local path)"
+        } else if d_st <= 2u64 {
+            "did you mean `status`? (or pass `./${raw_target}` for a local path)"
+        } else {
+            "run `bloodpool publish --help` for subcommands (`check`, `status`), or pass `./${raw_target}` for a local directory"
+        }
+        return usage_err("unknown_command", "unknown command '${raw_target}'", hint, global.json)
+    }
+    match bloodpool.core.parse_target(raw_target, reg_hosts) {
+        bloodpool.core.ParsedTarget.LocalPath { path } => {
+            CliCommand.Publish {
+                args: PublishCliArgs {
+                    target: path,
+                    tag,
+                    key_path: pub_key_val,
+                    principal: (parsed.flag_value("principal") ?? "").trim(),
+                    dry_run: parsed.has_flag("dry-run"),
+                    global: global.clone(),
+                }
+            }
+        }
+        bloodpool.core.ParsedTarget.Ambiguous { code, message, hint, .. } => usage_err(code, message, hint, global.json)
+        _ => usage_err("unsupported_target", "`bloodpool publish` accepts a local filesystem path only (default `.`)", "use `bloodpool publish check <vcs>` to inspect a remote repo", global.json)
+    }
+}
+
+priv fn parse_name_cmd(parsed: MatchedCmd, global: GlobalCliOpts) -> CliCommand {
+    if parsed.path.len() < 2u64 {
+        let help_argv: Vec<str> = if global.json { ["name", "--help", "--json"] } else { ["name", "--help"] }
+        return parse_cli_args(help_argv.view_of())
+    }
+    if parsed.positionals.len() != 1u64 {
+        return usage_err("missing_candidate", "`bloodpool name check` requires exactly one candidate package name", "e.g. `bloodpool name check bluet.fletcher4`", global.json)
+    }
+    let gh = parsed.flag_value("github-handle") ?? ""
+    if parsed.has_flag("github-handle") && (bloodpool.core.normalize_github_handle(gh) is Option.None) {
+        return usage_err(
+            "invalid_github_handle",
+            "invalid `--github-handle` '${gh}': cannot be normalized into a valid Bloodpool scope",
+            "pass a GitHub handle starting with a letter and 3..=24 normalized characters (e.g. `--github-handle BloodPool-Dev`)",
+            global.json,
+        )
+    }
+    CliCommand.NameCheck {
+        args: NameCheckCliArgs {
+            candidate: parsed.positionals[0u64].clone(),
+            github_handle: gh,
+            global: global.clone(),
+        }
+    }
+}
+
+priv fn parse_auth_cmd(
+    parsed: MatchedCmd,
+    global: GlobalCliOpts,
+    reg_hosts: [str],
+) -> CliCommand {
+    if parsed.path.len() < 2u64 || (parsed.path.len() == 2u64 && (parsed.path[1u64] == "key" || parsed.path[1u64] == "vcs" || parsed.path[1u64] == "oidc")) {
+        let help_argv: Vec<str> = []
+        for seg in parsed.path { help_argv.push(seg.clone()) }
+        help_argv.push("--help")
+        if global.json { help_argv.push("--json") }
+        return parse_cli_args(help_argv.view_of())
+    }
+    if parsed.path.len() == 3u64 {
+        let grp = parsed.path[1u64]
+        let act = parsed.path[2u64]
+        let need: u64 = if grp == "vcs" && act == "visibility" {
+            2u64
+        } else if act == "add" || act == "revoke" || act == "link" || act == "unlink" {
+            1u64
+        } else {
+            0u64
+        }
+        if parsed.positionals.len() != need {
+            let sub = std.text.join(parsed.path, " ")
+            return usage_err(
+                "invalid_arguments",
+                "`bloodpool ${sub}` expects ${need} positional argument(s), got ${parsed.positionals.len()}",
+                "run `bloodpool ${sub} --help` for usage",
+                global.json,
+            )
+        }
+        if grp == "vcs" && act == "visibility" {
+            let mode = parsed.positionals[1u64]
+            if mode != "public" && mode != "private" {
+                return usage_err(
+                    "invalid_visibility",
+                    "invalid visibility '${mode}': expected `public` or `private`",
+                    "run `bloodpool auth vcs visibility <account-id> <public|private>`",
+                    global.json,
+                )
+            }
+        }
+        let norm_pos = parsed.positionals.clone()
+        if grp == "oidc" && act == "list" {
+            if parsed.has_flag("package") {
+                let raw_pf = (parsed.flag_value("package") ?? "").trim()
+                if raw_pf.len() == 0u64 {
+                    return usage_err(
+                        "invalid_package",
+                        "`--package` cannot be empty or whitespace",
+                        "omit `--package` to list all scope policies, or pass a valid slug or `<scope>.<pkg>`",
+                        global.json,
+                    )
+                }
+                if !is_safe_pkg_override_name(raw_pf) {
+                    return usage_err(
+                        "invalid_package",
+                        "invalid `--package` value '${raw_pf}'",
+                        "pass a package slug (e.g. `fletcher4`) or canonical `<scope>.<pkg[.sub]>`",
+                        global.json,
+                    )
+                }
+            }
+        }
+        if grp == "oidc" && act == "add" {
+            let raw_pkg = parsed.positionals[0u64]
+            // Strictly pin URL parsing ONLY to the selected `--registry` host so a staging `.io` URL
+            // can NEVER be silently normalized into a production `.dev` OIDC policy (or vice versa)!
+            let selected_auth = extract_authority_from_origin(global.registry)
+            let selected_hosts: [str; 1] = [selected_auth]
+            let is_url = raw_pkg.starts_with("http://") || raw_pkg.starts_with("https://")
+            match bloodpool.core.parse_target(raw_pkg, selected_hosts) {
+                bloodpool.core.ParsedTarget.RegistryPkg { blood_name, version: Option.None, .. } => {
+                    norm_pos[0u64] = blood_name
+                }
+                bloodpool.core.ParsedTarget.Ambiguous { code, message, hint, .. } => return usage_err(code, message, hint, global.json)
+                _ => {
+                    if is_url {
+                        return usage_err(
+                            "registry_mismatch",
+                            "package URL '${raw_pkg}' does not belong to selected registry '${global.registry}'",
+                            "pass `--registry <origin>` matching the URL or pass a canonical `<scope>.<pkg>` name directly",
+                            global.json,
+                        )
+                    }
+                    return usage_err(
+                        "unsupported_target",
+                        "`bloodpool auth oidc add` requires an unversioned canonical `<scope>.<pkg>` package name",
+                        "e.g. `bloodpool auth oidc add bluet.fletcher4`",
+                        global.json,
+                    )
+                }
+            }
+            let op_v = (parsed.flag_value("operation") ?? "publish").trim()
+            if op_v != "publish" && op_v != "yank" {
+                return usage_err("invalid_operation", "invalid `--operation` '${op_v}': expected `publish` or `yank`", "pass `--operation publish` or `--operation yank`", global.json)
+            }
+            let org_v = (parsed.flag_value("vcs-origin") ?? "https://github.com").trim()
+            if bloodpool.core.canonicalize_https_origin(org_v) != Option.Some("https://github.com") {
+                return usage_err("unsupported_vcs_origin", "`--vcs-origin` currently only supports `https://github.com`", "omit `--vcs-origin` or pass `--vcs-origin https://github.com`", global.json)
+            }
+            if parsed.has_flag("owner-id") && !is_positive_numeric_id_cli((parsed.flag_value("owner-id") ?? "").trim()) {
+                return usage_err("invalid_owner_id", "`--owner-id` must be a positive base-10 numeric GitHub user/org ID", "lookup your numeric ID via `bloodpool auth vcs list`", global.json)
+            }
+            if parsed.has_flag("repo-id") && !is_positive_numeric_id_cli((parsed.flag_value("repo-id") ?? "").trim()) {
+                return usage_err("invalid_repo_id", "`--repo-id` must be a positive base-10 numeric GitHub repository ID", "lookup your repo ID via `gh api repos/<owner>/<repo> --jq .id`", global.json)
+            }
+            if parsed.has_flag("workflow") && !is_safe_github_workflow_path_cli((parsed.flag_value("workflow") ?? "").trim()) {
+                return usage_err("invalid_workflow_path", "`--workflow` must be `.github/workflows/<file>.yml` or `.yaml`", "example: `--workflow .github/workflows/publish.yml`", global.json)
+            }
+            let ref_v = (parsed.flag_value("ref-prefix") ?? "refs/tags/").trim()
+            if !is_safe_oidc_ref_prefix_cli(op_v, ref_v) {
+                let ref_hint = if op_v == "publish" { "publish OIDC policies require a `refs/tags/` prefix (e.g. `--ref-prefix refs/tags/`)" } else { "pass a valid Git ref prefix starting with `refs/` without wildcards or invalid Git ref characters" }
+                return usage_err("invalid_ref_prefix", "invalid `--ref-prefix` '${ref_v}' for operation `${op_v}`", ref_hint, global.json)
+            }
+        }
+        return CliCommand.Auth {
+            args: AuthCliArgs {
+                subcommand_path: parsed.path.clone(),
+                positionals: norm_pos,
+                principal: (parsed.flag_value("principal") ?? "").trim(),
+                package_filter: (parsed.flag_value("package") ?? "").trim(),
+                oidc_operation: (parsed.flag_value("operation") ?? "publish").trim(),
+                oidc_vcs_origin: (parsed.flag_value("vcs-origin") ?? "https://github.com").trim(),
+                oidc_owner_id: (parsed.flag_value("owner-id") ?? "").trim(),
+                oidc_repo_id: (parsed.flag_value("repo-id") ?? "").trim(),
+                oidc_workflow: (parsed.flag_value("workflow") ?? "").trim(),
+                oidc_ref_prefix: (parsed.flag_value("ref-prefix") ?? "refs/tags/").trim(),
+                global: global.clone(),
+            }
+        }
+    }
+    CliCommand.Auth {
+        args: AuthCliArgs {
+            subcommand_path: parsed.path.clone(),
+            positionals: parsed.positionals.clone(),
+            principal: (parsed.flag_value("principal") ?? "").trim(),
+            package_filter: (parsed.flag_value("package") ?? "").trim(),
+            oidc_operation: (parsed.flag_value("operation") ?? "publish").trim(),
+            oidc_vcs_origin: (parsed.flag_value("vcs-origin") ?? "https://github.com").trim(),
+            oidc_owner_id: (parsed.flag_value("owner-id") ?? "").trim(),
+            oidc_repo_id: (parsed.flag_value("repo-id") ?? "").trim(),
+            oidc_workflow: (parsed.flag_value("workflow") ?? "").trim(),
+            oidc_ref_prefix: (parsed.flag_value("ref-prefix") ?? "refs/tags/").trim(),
+            global: global.clone(),
+        }
+    }
+}

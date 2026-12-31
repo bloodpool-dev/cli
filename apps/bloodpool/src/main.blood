@@ -1,0 +1,594 @@
+namespace bloodpool.cli
+
+pub const CLI_VERSION: str = "0.1.0"
+
+@derive(std.Json)
+priv struct CliErrorEnvelope {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: CliErrorDetail
+}
+
+@derive(std.Json)
+priv struct CliVersionEnvelope {
+    pub schema_version: u64
+    pub ok: bool
+    pub name: str
+    pub version: str
+}
+
+@derive(std.Json)
+priv struct CliHelpPayload {
+    pub path: Vec<str>
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct CliHelpEnvelope {
+    pub schema_version: u64
+    pub ok: bool
+    pub help: CliHelpPayload
+}
+
+@derive(std.Json)
+priv struct CliCompletionsEnvelope {
+    pub schema_version: u64
+    pub ok: bool
+    pub shell: str
+    pub name: str
+    pub script: str
+}
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while true {
+        match std.sys.Env.arg(i) {
+            Option.Some(a) => {
+                out.push(a)
+                i += 1u64
+            }
+            Option.None => break
+        }
+    }
+    out
+}
+
+/// Writes to stdout, returning `false` on I/O failure so callers never silently exit 0 when
+/// primary output / JSON could not be emitted!
+priv fn write_stdout_checked(s: str) -> bool needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(bytes.view_of())?; true } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error [stdout_write_failed]: failed writing to stdout (${kind})")
+            false
+        }
+    }
+}
+
+priv fn write_line_checked(s: str) -> bool needs { std.sys.Stdio } {
+    write_stdout_checked("${s}\n")
+}
+
+/// Emits a strict `schema_version=1` JSON error on stdout (when `json == true`) or clean human
+/// diagnostics on stderr (when `json == false`), then exits with `exit_code`.
+pub fn format_cli_error_json(exit_code: u8, code: str, message: str, hint: str) -> str {
+    std.json.encode(CliErrorEnvelope {
+        schema_version: 1u64,
+        ok: false,
+        exit_code,
+        error: CliErrorDetail {
+            code: code.clone(),
+            message: message.clone(),
+            hint: hint.clone(),
+        },
+    })
+}
+
+priv fn emit_error_and_exit(exit_code: u8, code: str, message: str, hint: str, json: bool) needs { std.sys.Stdio, std.sys.Process } {
+    if json {
+        if !write_line_checked(format_cli_error_json(exit_code, code, message, hint)) {
+            std.sys.Process.exit(1u8)
+        }
+    } else {
+        std.sys.Stdio.eprintln("error [${sanitize_terminal_line(code)}]: ${sanitize_terminal_line(message)}")
+        if hint.len() > 0u64 {
+            std.sys.Stdio.eprintln("hint: ${sanitize_terminal_line(hint)}")
+        }
+    }
+    std.sys.Process.exit(exit_code)
+}
+
+priv fn print_check_publish_report(r: CheckPublishReport) -> bool needs { std.sys.Stdio } {
+    let status = if r.ok { "PASS" } else { "FAIL" }
+    let ok = write_line_checked("[${status}] bloodpool publish check: ${sanitize_terminal_line(r.package_name)} ${sanitize_terminal_line(r.version)} (${sanitize_terminal_line(r.target)})")
+    if r.tree_hash.len() > 0u64 { ok = write_line_checked("  tree_hash: ${sanitize_terminal_line(r.tree_hash)}") && ok }
+    if r.commit.len() > 0u64 { ok = write_line_checked("  commit:    ${sanitize_terminal_line(r.commit)}") && ok }
+    let sec_note = if r.external_checked && !r.external_check_ok { " (unverified: external check failed)" } else { "" }
+    ok = write_line_checked("  security:  zero_cap=${r.security.zero_cap} zero_unsafe=${r.security.zero_unsafe} zero_ffi=${r.security.zero_ffi}${sec_note}") && ok
+    if r.external_checked {
+        ok = write_line_checked("  external:  ${if r.external_check_ok { "ok" } else { "FAILED" }}") && ok
+    }
+    if r.tests_run {
+        let t_lbl = if r.test_state == "passed" {
+            "ok"
+        } else if r.test_state == "no_tests" {
+            "none (0 tests)"
+        } else {
+            "FAILED"
+        }
+        ok = write_line_checked("  tests:     ${t_lbl}") && ok
+    }
+    for f in r.findings {
+        ok = write_line_checked("  [${sanitize_terminal_line(f.severity)}] (${sanitize_terminal_line(f.code)}) ${sanitize_terminal_line(f.message)}") && ok
+        if f.hint.len() > 0u64 { ok = write_line_checked("    hint: ${sanitize_terminal_line(f.hint)}") && ok }
+    }
+    ok
+}
+
+priv fn print_add_report(r: AddReport) -> bool needs { std.sys.Stdio } {
+    let status = if r.ok {
+        if r.dry_run { "DRY-RUN" } else { "OK" }
+    } else if r.exit_code == 3u8 {
+        "HUMAN APPROVAL REQUIRED"
+    } else {
+        "FAIL"
+    }
+    let ok = write_line_checked("[${status}] bloodpool add: ${sanitize_terminal_line(r.package_name)} ${sanitize_terminal_line(r.version)} (${sanitize_terminal_line(r.spec)})")
+    if r.version_floor.len() > 0u64 { ok = write_line_checked("  version_floor:    ${sanitize_terminal_line(r.version_floor)}") && ok }
+    if r.tree_hash.len() > 0u64 { ok = write_line_checked("  tree_hash:        ${sanitize_terminal_line(r.tree_hash)}") && ok }
+    if r.rolled_back { ok = write_line_checked("  rollback:         package.blood and ${sanitize_terminal_line(r.lock_path)} restored") && ok }
+    if r.approval_command.len() > 0u64 { ok = write_line_checked("  approval_command: ${sanitize_terminal_line(r.approval_command)}") && ok }
+    for ce in r.cooldown_releases {
+        let role = if ce.direct { "direct" } else { "transitive" }
+        ok = write_line_checked("  cooldown (${role}): ${sanitize_terminal_line(ce.blood_name)}@${sanitize_terminal_line(ce.version)} expires ${sanitize_terminal_line(ce.cooldown_until_utc)}") && ok
+    }
+    if r.required_grants.len() > 0u64 {
+        let gt = if r.grants_target.len() > 0u64 { r.grants_target.clone() } else { "package.blood" }
+        ok = write_line_checked("  grants_target:    add to `grants: [...]` in ${sanitize_terminal_line(gt)}") && ok
+        for g in r.required_grants {
+            ok = write_line_checked("  required_grant:   ${sanitize_terminal_line(g)}") && ok
+        }
+    }
+    for me in r.required_manifest_edits {
+        ok = write_line_checked("  manifest_edit:    ${sanitize_terminal_line(me)}") && ok
+    }
+    for f in r.findings {
+        ok = write_line_checked("  [${sanitize_terminal_line(f.severity)}] (${sanitize_terminal_line(f.code)}) ${sanitize_terminal_line(f.message)}") && ok
+        if f.hint.len() > 0u64 { ok = write_line_checked("    hint: ${sanitize_terminal_line(f.hint)}") && ok }
+    }
+    if r.authority_detail.len() > 0u64 {
+        ok = write_line_checked("\n--- Authority Detail ---\n${sanitize_terminal_multiline(r.authority_detail)}") && ok
+    }
+    ok
+}
+
+priv fn print_rename_report(r: MigrateNameReport) -> bool needs { std.sys.Stdio } {
+    let status = if r.ok {
+        if r.applied { "RENAMED" } else { "DRY-RUN" }
+    } else {
+        "FAIL"
+    }
+    let ok = write_line_checked("[${status}] bloodpool rename: ${sanitize_terminal_line(r.old_name)} -> ${sanitize_terminal_line(r.new_name)}")
+    if r.rolled_back { ok = write_line_checked("  rollback: all modified files restored") && ok }
+    for e in r.edited_files {
+        ok = write_line_checked("  edit: ${sanitize_terminal_line(e.path)} (${e.replacements} change(s))") && ok
+    }
+    for f in r.findings {
+        ok = write_line_checked("  [${sanitize_terminal_line(f.severity)}] (${sanitize_terminal_line(f.code)}) ${sanitize_terminal_line(f.message)}") && ok
+        if f.hint.len() > 0u64 { ok = write_line_checked("    hint: ${sanitize_terminal_line(f.hint)}") && ok }
+    }
+    ok
+}
+
+priv fn print_name_check_report(r: NameCheckReport) -> bool needs { std.sys.Stdio } {
+    let status = if r.ok { "VALID" } else { "INVALID" }
+    let ok = write_line_checked("[${status}] bloodpool name check: ${sanitize_terminal_line(r.candidate)} (${sanitize_terminal_line(r.status)})")
+    if r.scope.len() > 0u64 { ok = write_line_checked("  scope:   ${sanitize_terminal_line(r.scope)}") && ok }
+    if r.pkg.len() > 0u64 { ok = write_line_checked("  pkg:     ${sanitize_terminal_line(r.pkg)}") && ok }
+    if r.normalized_github_scope is Option.Some(gs) {
+        ok = write_line_checked("  github_scope: ${sanitize_terminal_line(gs)}") && ok
+    }
+    ok = write_line_checked("  message: ${sanitize_terminal_line(r.message)}") && ok
+    if r.hint.len() > 0u64 { ok = write_line_checked("  hint:    ${sanitize_terminal_line(r.hint)}") && ok }
+    ok
+}
+
+priv fn print_search_report(r: SearchReport) -> bool needs { std.sys.Stdio } {
+    if !r.ok {
+        if r.error is Option.Some(e) {
+            std.sys.Stdio.eprintln("error [${sanitize_terminal_line(e.code)}]: ${sanitize_terminal_line(e.message)}")
+            if e.hint.len() > 0u64 { std.sys.Stdio.eprintln("hint: ${sanitize_terminal_line(e.hint)}") }
+        }
+        return true
+    }
+    let q_lbl = if r.query.len() > 0u64 { " for '${sanitize_terminal_line(r.query)}'" } else { "" }
+    let ok = write_line_checked("Bloodpool search${q_lbl}: ${r.count} package(s) on ${sanitize_terminal_line(r.registry)}")
+    for p in r.packages {
+        let ver = match p.recommended_version {
+            Option.Some(v) => v.clone()
+            Option.None => if p.latest_version.len() > 0u64 { "${p.latest_version} (cooldown/prerelease)" } else { "-" }
+        }
+        let sec = if p.required_authority.caps_unrestricted {
+            "Unrestricted"
+        } else if p.zero_cap && p.zero_ffi {
+            "0-cap, 0-ffi"
+        } else if p.zero_cap {
+            "0-cap, FFI"
+        } else {
+            "caps:${p.required_authority.caps.len()}"
+        }
+        ok = write_line_checked("  ${sanitize_terminal_line(p.blood_name)}  ${sanitize_terminal_line(ver)}  [${sanitize_terminal_line(p.verification_state)} | ${sec}]") && ok
+        if p.untrusted_description.len() > 0u64 {
+            ok = write_line_checked("    ${sanitize_terminal_line(p.untrusted_description)}") && ok
+        }
+    }
+    if r.has_more {
+        if r.next_cursor is Option.Some(nc) {
+            ok = write_line_checked("  ... more results available (pass `--cursor ${nc}`)") && ok
+        }
+    }
+    ok
+}
+
+priv fn print_info_report(r: InfoReport) -> bool needs { std.sys.Stdio } {
+    if !r.ok {
+        if r.error is Option.Some(e) {
+            std.sys.Stdio.eprintln("error [${sanitize_terminal_line(e.code)}]: ${sanitize_terminal_line(e.message)}")
+            if e.hint.len() > 0u64 { std.sys.Stdio.eprintln("hint: ${sanitize_terminal_line(e.hint)}") }
+        }
+        return true
+    }
+    if r.kind == "official_blood_pkg" {
+        let ok = write_line_checked("[OFFICIAL] ${sanitize_terminal_line(r.blood_name)} (official Blood standard-distribution package)")
+        ok = write_line_checked("  install: ${sanitize_terminal_line(r.install_command)}") && ok
+        ok = write_line_checked("  docs:    ${sanitize_terminal_line(r.url)}") && ok
+        return ok
+    }
+    let ver_lbl = if r.selected_version.len() > 0u64 { "@${sanitize_terminal_line(r.selected_version)}" } else { "" }
+    let ok = write_line_checked("${sanitize_terminal_line(r.blood_name)}${ver_lbl} (${sanitize_terminal_line(r.url)})")
+    if r.card is Option.Some(c) {
+        if c.yanked { ok = write_line_checked("  STATUS:       YANKED (do not install)") && ok }
+        ok = write_line_checked("  verification: ${sanitize_terminal_line(c.verification_state)} (Blood ${sanitize_terminal_line(c.selected_blood_version)}, tests=${sanitize_terminal_line(c.test_state)}, lint=${c.lint_warnings}, proved=${c.proved_count}/${c.proved_count + c.checked_count})") && ok
+        if c.verified_arches.len() > 0u64 {
+            ok = write_line_checked("  verified:     ${sanitize_terminal_line(std.text.join(c.verified_arches, ", "))}") && ok
+        }
+        if c.pending_arches.len() > 0u64 {
+            ok = write_line_checked("  pending:      ${sanitize_terminal_line(std.text.join(c.pending_arches, ", "))}") && ok
+        }
+        if c.failed_arches.len() > 0u64 {
+            ok = write_line_checked("  failed:       ${sanitize_terminal_line(std.text.join(c.failed_arches, ", "))}") && ok
+        }
+        let auth_lbl = if c.required_authority.caps_unrestricted {
+            "Unrestricted (manifest omits `caps:`)"
+        } else if c.zero_cap && c.zero_ffi {
+            "zero-cap, zero-FFI"
+        } else {
+            "caps=[${std.text.join(c.caps, ", ")}] ffi=${c.required_authority.allow_ffi}"
+        }
+        ok = write_line_checked("  authority:    ${sanitize_terminal_line(auth_lbl)}") && ok
+        if c.cooldown_until_utc.len() > 0u64 {
+            ok = write_line_checked("  cooldown_utc: ${sanitize_terminal_line(c.cooldown_until_utc)}") && ok
+        }
+        ok = write_line_checked("  tree_hash:    ${sanitize_terminal_line(c.tree_hash)}") && ok
+        ok = write_line_checked("  install:      ${sanitize_terminal_line(r.install_command)}") && ok
+        if c.untrusted_license.len() > 0u64 {
+            ok = write_line_checked("  license:      ${sanitize_terminal_line(c.untrusted_license)} (untrusted metadata)") && ok
+        }
+        if c.untrusted_description.len() > 0u64 {
+            ok = write_line_checked("  description:  ${sanitize_terminal_line(c.untrusted_description)}") && ok
+        }
+        if c.deps.len() > 0u64 {
+            ok = write_line_checked("  deps (${c.deps.len()}):") && ok
+            for d in c.deps {
+                let t_note = if d.is_test_dep { " [test]" } else { "" }
+                ok = write_line_checked("    - ${sanitize_terminal_line(d.dep_name)} ${sanitize_terminal_line(d.version_req)}${t_note}") && ok
+            }
+        }
+        if c.public_api_sigs.len() > 0u64 {
+            ok = write_line_checked("\n--- Public API ---\n${sanitize_terminal_multiline(c.public_api_sigs)}") && ok
+        }
+    } else if r.index is Option.Some(idx) {
+        ok = write_line_checked("  releases: ${idx.releases.len()} (all_yanked=${idx.all_yanked})") && ok
+        ok = write_line_checked("  install:  ${sanitize_terminal_line(r.install_command)}") && ok
+    }
+    ok
+}
+
+priv fn print_publish_status_report(r: PublishStatusReport) -> bool needs { std.sys.Stdio } {
+    if !r.ok {
+        if r.error is Option.Some(e) {
+            std.sys.Stdio.eprintln("error [${sanitize_terminal_line(e.code)}]: ${sanitize_terminal_line(e.message)}")
+            if e.hint.len() > 0u64 { std.sys.Stdio.eprintln("hint: ${sanitize_terminal_line(e.hint)}") }
+        }
+        return true
+    }
+    let st = if r.yanked { "YANKED" } else { r.verification_state }
+    let ok = write_line_checked("[${sanitize_terminal_line(st)}] bloodpool publish status: ${sanitize_terminal_line(r.blood_name)}@${sanitize_terminal_line(r.version)}")
+    ok = write_line_checked("  toolchain:    Blood ${sanitize_terminal_line(r.selected_blood_version)} (tests=${sanitize_terminal_line(r.test_state)}, lint=${r.lint_warnings}, proved=${r.proved_count}/${r.proved_count + r.checked_count})") && ok
+    if r.verified_arches.len() > 0u64 { ok = write_line_checked("  verified:     ${sanitize_terminal_line(std.text.join(r.verified_arches, ", "))}") && ok }
+    if r.pending_arches.len() > 0u64 { ok = write_line_checked("  pending:      ${sanitize_terminal_line(std.text.join(r.pending_arches, ", "))}") && ok }
+    if r.failed_arches.len() > 0u64 { ok = write_line_checked("  failed:       ${sanitize_terminal_line(std.text.join(r.failed_arches, ", "))}") && ok }
+    if r.error_arches.len() > 0u64 { ok = write_line_checked("  infra_error:  ${sanitize_terminal_line(std.text.join(r.error_arches, ", "))}") && ok }
+    if r.cooldown_until_utc.len() > 0u64 { ok = write_line_checked("  cooldown_utc: ${sanitize_terminal_line(r.cooldown_until_utc)}") && ok }
+    ok = write_line_checked("  url:          ${sanitize_terminal_line(r.url)}") && ok
+    if r.hint.len() > 0u64 { ok = write_line_checked("  next:         ${sanitize_terminal_line(r.hint)}") && ok }
+    ok
+}
+
+priv fn print_publish_report(r: PublishReport) -> bool needs { std.sys.Stdio } {
+    if !r.ok {
+        if r.error is Option.Some(e) {
+            std.sys.Stdio.eprintln("error [${sanitize_terminal_line(e.code)}]: ${sanitize_terminal_line(e.message)}")
+            if e.hint.len() > 0u64 { std.sys.Stdio.eprintln("hint: ${sanitize_terminal_line(e.hint)}") }
+        }
+        if r.workspace_members.len() > 0u64 {
+            for m in r.workspace_members {
+                std.sys.Stdio.eprintln("  member: ${sanitize_terminal_line(m)}")
+            }
+        }
+        for f in r.findings {
+            std.sys.Stdio.eprintln("  [${sanitize_terminal_line(f.severity)}] (${sanitize_terminal_line(f.code)}) ${sanitize_terminal_line(f.message)}")
+            if f.hint.len() > 0u64 { std.sys.Stdio.eprintln("    hint: ${sanitize_terminal_line(f.hint)}") }
+        }
+        return true
+    }
+    let badge = if r.dry_run { "DRY-RUN" } else if r.repaired_static_artifacts { "REPAIRED" } else { "PUBLISHED" }
+    let ok = write_line_checked("[${badge}] bloodpool publish: ${sanitize_terminal_line(r.blood_name)}@${sanitize_terminal_line(r.version)} (${sanitize_terminal_line(r.auth_method)})")
+    ok = write_line_checked("  repo:      ${sanitize_terminal_line(r.repo_url)} (${sanitize_terminal_line(r.tag)} -> ${sanitize_terminal_line(r.commit_sha)})") && ok
+    if r.subpath.len() > 0u64 { ok = write_line_checked("  subpath:   ${sanitize_terminal_line(r.subpath)}") && ok }
+    if r.tree_hash.len() > 0u64 { ok = write_line_checked("  tree_hash: ${sanitize_terminal_line(r.tree_hash)}") && ok }
+    if !r.dry_run {
+        ok = write_line_checked("  log_seq:   ${r.transparency_seq}") && ok
+        ok = write_line_checked("  url:       ${sanitize_terminal_line(r.url)}") && ok
+        if r.cooldown_until_utc.len() > 0u64 {
+            ok = write_line_checked("  cooldown:  24h safety window until ${sanitize_terminal_line(r.cooldown_until_utc)}") && ok
+        }
+        if r.self_test_command.len() > 0u64 {
+            ok = write_line_checked("  self_test: ${sanitize_terminal_line(r.self_test_command)}") && ok
+        }
+        let st_reg = if r.registry != DEFAULT_REGISTRY_ORIGIN { " --registry ${r.registry}" } else { "" }
+        ok = write_line_checked("  status:    bloodpool${sanitize_terminal_line(st_reg)} publish status ${sanitize_terminal_line(r.blood_name)}@${sanitize_terminal_line(r.version)}") && ok
+    }
+    ok
+}
+
+priv fn print_yank_report(r: YankReport) -> bool needs { std.sys.Stdio } {
+    if !r.ok {
+        if r.error is Option.Some(e) {
+            std.sys.Stdio.eprintln("error [${sanitize_terminal_line(e.code)}]: ${sanitize_terminal_line(e.message)}")
+            if e.hint.len() > 0u64 { std.sys.Stdio.eprintln("hint: ${sanitize_terminal_line(e.hint)}") }
+        }
+        return true
+    }
+    let badge = if r.dry_run { "DRY-RUN" } else { "YANKED" }
+    let ok = write_line_checked("[${badge}] bloodpool yank: ${sanitize_terminal_line(r.blood_name)}@${sanitize_terminal_line(r.version)} (${sanitize_terminal_line(r.auth_method)})")
+    if r.reason.len() > 0u64 { ok = write_line_checked("  reason: ${sanitize_terminal_line(r.reason)}") && ok }
+    if r.yanked_at_utc.len() > 0u64 { ok = write_line_checked("  at_utc: ${sanitize_terminal_line(r.yanked_at_utc)}") && ok }
+    ok
+}
+
+priv fn print_auth_report(r: AuthReport) -> bool needs { std.sys.Stdio } {
+    if !r.ok {
+        if r.error is Option.Some(e) {
+            std.sys.Stdio.eprintln("error [${sanitize_terminal_line(e.code)}]: ${sanitize_terminal_line(e.message)}")
+            if e.hint.len() > 0u64 { std.sys.Stdio.eprintln("hint: ${sanitize_terminal_line(e.hint)}") }
+        }
+        return true
+    }
+    let ok = write_line_checked("[OK] bloodpool ${sanitize_terminal_line(r.action)} (${sanitize_terminal_line(r.registry)})")
+    if r.scope.len() > 0u64 { ok = write_line_checked("  scope:   ${sanitize_terminal_line(r.scope)}") && ok }
+    if r.status.len() > 0u64 { ok = write_line_checked("  status:  ${sanitize_terminal_line(r.status)}") && ok }
+    if r.session_expires_at_utc.len() > 0u64 { ok = write_line_checked("  expires: ${sanitize_terminal_line(r.session_expires_at_utc)}") && ok }
+    if r.action == "auth status" {
+        ok = write_line_checked("  keys:    ${r.ssh_key_count} active SSH Ed25519 key(s), ${r.oidc_policy_count} OIDC policy(s)") && ok
+    }
+    for k in r.keys {
+        ok = write_line_checked("  key #${k.id}: ${sanitize_terminal_line(k.principal)}  ${sanitize_terminal_line(k.public_key)}") && ok
+    }
+    for v in r.vcs_accounts {
+        let vis = if v.is_public { "public" } else { "private" }
+        ok = write_line_checked("  vcs #${v.id}: ${sanitize_terminal_line(v.instance_origin)}  ${sanitize_terminal_line(v.subject_kind)}:${sanitize_terminal_line(v.subject_id)} (@${sanitize_terminal_line(v.login)}, ${vis})") && ok
+    }
+    for p in r.oidc_policies {
+        ok = write_line_checked("  oidc #${p.id}: ${sanitize_terminal_line(p.blood_name)} [${sanitize_terminal_line(p.operation)}] ${sanitize_terminal_line(p.vcs_instance_origin)} owner=${sanitize_terminal_line(p.immutable_owner_id)} repo=${sanitize_terminal_line(p.immutable_repo_id)} ${sanitize_terminal_line(p.workflow_path)} (${sanitize_terminal_line(p.ref_prefix)})") && ok
+    }
+    if r.message.len() > 0u64 { ok = write_line_checked("  ${sanitize_terminal_line(r.message)}") && ok }
+    ok
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    provide { RegistryHttp.Curl } {
+    let args = collect_args()
+    match parse_cli_args(args.view_of()) {
+        CliCommand.Help { path, text, json } => {
+            let wrote = if json {
+                write_line_checked(std.json.encode(CliHelpEnvelope {
+                    schema_version: 1u64,
+                    ok: true,
+                    help: CliHelpPayload { path, text },
+                }))
+            } else {
+                write_stdout_checked(text)
+            }
+            if !wrote { std.sys.Process.exit(1u8) }
+        }
+        CliCommand.Version { json } => {
+            let wrote = if json {
+                write_line_checked(std.json.encode(CliVersionEnvelope {
+                    schema_version: 1u64, ok: true, name: "bloodpool", version: CLI_VERSION,
+                }))
+            } else {
+                write_line_checked("bloodpool ${CLI_VERSION}")
+            }
+            if !wrote { std.sys.Process.exit(1u8) }
+        }
+        CliCommand.Completions { shell, bin_name, text, json } => {
+            let wrote = if json {
+                write_line_checked(std.json.encode(CliCompletionsEnvelope {
+                    schema_version: 1u64, ok: true, shell, name: bin_name, script: text,
+                }))
+            } else {
+                write_stdout_checked(text)
+            }
+            if !wrote { std.sys.Process.exit(1u8) }
+        }
+        CliCommand.UsageError { code, message, hint, json } => {
+            emit_error_and_exit(2u8, code, message, hint, json)
+        }
+        CliCommand.PublishCheck { args: cp_args } => {
+            let json = cp_args.global.json
+            let rep_opt: Option<CheckPublishReport> = try { Option.Some(run_check_publish(cp_args)?) } catch {
+                std.sys.IoError { kind, path } => {
+                    emit_error_and_exit(1u8, "io_error", "I/O error (${kind}) at '${path}'", "check path permissions and installed `blood`/`git` binaries", json)
+                    Option.None
+                }
+            }
+            if rep_opt is Option.Some(report) {
+                let wrote = if json {
+                    write_line_checked(std.json.encode(report))
+                } else if !cp_args.global.quiet || !report.ok {
+                    print_check_publish_report(report)
+                } else {
+                    true
+                }
+                if !wrote { std.sys.Process.exit(1u8) }
+                if report.exit_code != 0u8 { std.sys.Process.exit(report.exit_code) }
+            }
+        }
+        CliCommand.Add { args: add_args } => {
+            let json = add_args.global.json
+            let rep_opt: Option<AddReport> = try { Option.Some(run_add(add_args)?) } catch {
+                std.sys.IoError { kind, path } => {
+                    emit_error_and_exit(1u8, "io_error", "I/O error (${kind}) at '${path}'", "check permissions and installed `blood`/`git` binaries", json)
+                    Option.None
+                }
+            }
+            if rep_opt is Option.Some(report) {
+                let wrote = if json {
+                    write_line_checked(std.json.encode(report))
+                } else if !add_args.global.quiet || !report.ok {
+                    print_add_report(report)
+                } else {
+                    true
+                }
+                if !wrote { std.sys.Process.exit(1u8) }
+                if report.exit_code != 0u8 { std.sys.Process.exit(report.exit_code) }
+            }
+        }
+        CliCommand.Rename { args: rn_args } => {
+            let json = rn_args.global.json
+            let rep_opt: Option<MigrateNameReport> = try { Option.Some(run_rename(rn_args)?) } catch {
+                std.sys.IoError { kind, path } => {
+                    emit_error_and_exit(1u8, "io_error", "I/O error (${kind}) at '${path}'", "check path permissions and installed `blood` binary", json)
+                    Option.None
+                }
+            }
+            if rep_opt is Option.Some(report) {
+                let wrote = if json {
+                    write_line_checked(std.json.encode(report))
+                } else if !rn_args.global.quiet || !report.ok {
+                    print_rename_report(report)
+                } else {
+                    true
+                }
+                if !wrote { std.sys.Process.exit(1u8) }
+                if report.exit_code != 0u8 { std.sys.Process.exit(report.exit_code) }
+            }
+        }
+        CliCommand.NameCheck { args: nc_args } => {
+            let report = run_name_check(nc_args)
+            let wrote = if nc_args.global.json {
+                write_line_checked(std.json.encode(report))
+            } else if !nc_args.global.quiet || !report.ok {
+                print_name_check_report(report)
+            } else {
+                true
+            }
+            if !wrote { std.sys.Process.exit(1u8) }
+            if report.exit_code != 0u8 { std.sys.Process.exit(report.exit_code) }
+        }
+        CliCommand.Search { args: s_args } => {
+            let report = run_search(s_args)
+            let wrote = if s_args.global.json {
+                write_line_checked(std.json.encode(report))
+            } else if !s_args.global.quiet || !report.ok {
+                print_search_report(report)
+            } else {
+                true
+            }
+            if !wrote { std.sys.Process.exit(1u8) }
+            if report.exit_code != 0u8 { std.sys.Process.exit(report.exit_code) }
+        }
+        CliCommand.Info { args: i_args } => {
+            let report = run_info(i_args)
+            let wrote = if i_args.global.json {
+                write_line_checked(std.json.encode(report))
+            } else if !i_args.global.quiet || !report.ok {
+                print_info_report(report)
+            } else {
+                true
+            }
+            if !wrote { std.sys.Process.exit(1u8) }
+            if report.exit_code != 0u8 { std.sys.Process.exit(report.exit_code) }
+        }
+        CliCommand.Yank { args: y_args } => {
+            let report = run_yank(y_args)
+            let wrote = if y_args.global.json {
+                write_line_checked(std.json.encode(report))
+            } else if !y_args.global.quiet || !report.ok {
+                print_yank_report(report)
+            } else {
+                true
+            }
+            if !wrote { std.sys.Process.exit(1u8) }
+            if report.exit_code != 0u8 { std.sys.Process.exit(report.exit_code) }
+        }
+        CliCommand.Publish { args: p_args } => {
+            let json = p_args.global.json
+            let rep_opt: Option<PublishReport> = try { Option.Some(run_publish(p_args)?) } catch {
+                std.sys.IoError { kind, path } => {
+                    emit_error_and_exit(1u8, "io_error", "I/O error (${kind}) at '${path}'", "check permissions and installed `blood`/`git`/`ssh-keygen` binaries", json)
+                    Option.None
+                }
+            }
+            if rep_opt is Option.Some(report) {
+                let wrote = if json {
+                    write_line_checked(std.json.encode(report))
+                } else if !p_args.global.quiet || !report.ok {
+                    print_publish_report(report)
+                } else {
+                    true
+                }
+                if !wrote { std.sys.Process.exit(1u8) }
+                if report.exit_code != 0u8 { std.sys.Process.exit(report.exit_code) }
+            }
+        }
+        CliCommand.PublishStatus { args: ps_args } => {
+            let report = run_publish_status(ps_args)
+            let wrote = if ps_args.global.json {
+                write_line_checked(std.json.encode(report))
+            } else if !ps_args.global.quiet || !report.ok {
+                print_publish_status_report(report)
+            } else {
+                true
+            }
+            if !wrote { std.sys.Process.exit(1u8) }
+            if report.exit_code != 0u8 { std.sys.Process.exit(report.exit_code) }
+        }
+        CliCommand.Auth { args: a_args } => {
+            let report = run_auth(a_args)
+            let wrote = if a_args.global.json {
+                write_line_checked(std.json.encode(report))
+            } else if !a_args.global.quiet || !report.ok {
+                print_auth_report(report)
+            } else {
+                true
+            }
+            if !wrote { std.sys.Process.exit(1u8) }
+            if report.exit_code != 0u8 { std.sys.Process.exit(report.exit_code) }
+        }
+    }
+    }
+}

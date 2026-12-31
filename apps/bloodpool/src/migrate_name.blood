@@ -1,0 +1,613 @@
+namespace bloodpool.cli
+
+priv const MAX_COMPILER_GUIDED_PASSES: u64 = 64u64
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MigrateFileEdit {
+    pub path: str
+    pub replacements: u64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MigrateNameReport {
+    pub schema_version: u64
+    pub ok: bool
+    pub exit_code: u8
+    pub error: Option<CliErrorDetail>
+    pub applied: bool
+    pub rolled_back: bool
+    pub old_name: str
+    pub new_name: str
+    pub edited_files: Vec<MigrateFileEdit>
+    pub findings: Vec<bloodpool.core.Finding>
+}
+
+priv struct FileBackup {
+    pub path: str
+    pub orig_bytes: Vec<u8>
+    pub written_bytes: Option<Vec<u8>> = Option.None
+}
+
+priv fn failed_rename_report(
+    rolled_back: bool,
+    old_name: str,
+    new_name: str,
+    edited_files: Vec<MigrateFileEdit>,
+    findings: Vec<bloodpool.core.Finding>,
+) -> MigrateNameReport {
+    let err = first_error_detail(findings.view_of(), "rename_failed", "bloodpool rename failed")
+    MigrateNameReport {
+        schema_version: 1u64,
+        ok: false,
+        exit_code: 1u8,
+        error: err,
+        applied: false,
+        rolled_back,
+        old_name: old_name.clone(),
+        new_name: new_name.clone(),
+        edited_files: edited_files.clone(),
+        findings: findings.clone(),
+    }
+}
+
+/// Collects all `.blood` source files belonging to the package, matching Blood's compiler walk:
+/// skips EVERY dot-prefixed entry (`.git`, `.blood`, `.archive`, etc.), excludes `target` ONLY
+/// at the checkout/package root (`dir == pkg_root`, NEVER excluding `src/target`), and includes `bench`.
+priv fn collect_all_blood_paths(
+    dir: str,
+    pkg_root: str,
+    depth: u64,
+    mut paths: Vec<str>,
+    mut errs: Vec<bloodpool.core.Finding>,
+) needs { std.sys.Fs } {
+    if depth > 16u64 {
+        errs.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "source_depth_exceeded",
+            message: "source tree under '${dir}' exceeded max depth (16)",
+            hint: "flatten deeply nested directories before renaming",
+        })
+        return
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, path } => {
+            errs.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "unreadable_source_dir",
+                message: "cannot list '${path}': ${kind}",
+                hint: "ensure source directories are readable",
+            })
+            return
+        }
+    }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        if dir == pkg_root && e.name == "target" { continue }
+        let full = path_join(dir, e.name)
+        match e.kind {
+            std.sys.FileKind.Dir => {
+                let is_sub = try { is_regular_package_marker(path_join(full, "package.blood"))? } catch {
+                    std.sys.IoError { kind, path } => {
+                        errs.push(bloodpool.core.Finding {
+                            severity: "error",
+                            code: "unreadable_package_boundary",
+                            message: "cannot inspect '${path}': ${kind}",
+                            hint: "fix permissions before renaming",
+                        })
+                        continue
+                    }
+                }
+                if !is_sub {
+                    let resolved_sub = try { std.sys.Fs.resolve(full)? } catch {
+                        std.sys.IoError { kind, path } => {
+                            errs.push(bloodpool.core.Finding {
+                                severity: "error",
+                                code: "unreadable_source_dir",
+                                message: "cannot resolve '${path}': ${kind}",
+                                hint: "fix permissions or broken symlinks before renaming",
+                            })
+                            continue
+                        }
+                    }
+                    if !path_within_root(resolved_sub, pkg_root) {
+                        errs.push(bloodpool.core.Finding {
+                            severity: "error",
+                            code: "source_escapes_package",
+                            message: "directory '${full}' resolves outside package root ('${resolved_sub}')",
+                            hint: "remove symlinks escaping the package directory before renaming",
+                        })
+                        continue
+                    }
+                    collect_all_blood_paths(resolved_sub, pkg_root, depth + 1u64, mut paths, mut errs)
+                }
+            }
+            std.sys.FileKind.File => {
+                let is_root_ws = dir == pkg_root && e.name == "workspace.blood"
+                if e.name.ends_with(".blood") && e.name != "package.blood" && !is_root_ws {
+                    let resolved_file = try { std.sys.Fs.resolve(full)? } catch {
+                        std.sys.IoError { kind, path } => {
+                            errs.push(bloodpool.core.Finding {
+                                severity: "error",
+                                code: "unreadable_source_file",
+                                message: "cannot resolve '${path}': ${kind}",
+                                hint: "fix permissions or broken symlinks before renaming",
+                            })
+                            continue
+                        }
+                    }
+                    if !path_within_root(resolved_file, pkg_root) {
+                        errs.push(bloodpool.core.Finding {
+                            severity: "error",
+                            code: "source_escapes_package",
+                            message: "file '${full}' resolves outside package root ('${resolved_file}')",
+                            hint: "remove symlinks escaping the package directory before renaming",
+                        })
+                        continue
+                    }
+                    paths.push(resolved_file)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Restores up to `count` backup files safely: verifies regular file kind AND guards against
+/// concurrent external edits (comparing current on-disk bytes to `written_bytes`).
+/// Returns `true` ONLY if EVERY single restore succeeded cleanly without external conflict!
+priv fn restore_backups(
+    backups: [FileBackup],
+    count: u64,
+    mut findings: Vec<bloodpool.core.Finding>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let limit = if count < backups.len() { count } else { backups.len() }
+    let all_ok = true
+    for i in 0u64..limit {
+        let b = backups[i]
+        let (ok, _) = restore_one_file_safe(
+            b.path,
+            true,
+            b.orig_bytes.view_of(),
+            b.written_bytes,
+            mut findings,
+        )
+        if !ok { all_ok = false }
+    }
+    all_ok
+}
+
+priv fn ensure_backup_recorded(
+    path: str,
+    orig_bytes: Vec<u8>,
+    written: Vec<u8>,
+    mut backups: Vec<FileBackup>,
+) {
+    for i in 0u64..backups.len() {
+        if backups[i].path == path {
+            // Keep existing `orig_bytes` AND last confirmed `written_bytes` baseline intact!
+            return
+        }
+    }
+    backups.push(FileBackup {
+        path: path.clone(),
+        orig_bytes: orig_bytes.clone(),
+        written_bytes: Option.Some(written.clone()),
+    })
+}
+
+priv fn set_backup_written(path: str, written: Vec<u8>, mut backups: Vec<FileBackup>) {
+    for i in 0u64..backups.len() {
+        if backups[i].path == path {
+            backups[i] = FileBackup {
+                path: backups[i].path.clone(),
+                orig_bytes: backups[i].orig_bytes.clone(),
+                written_bytes: Option.Some(written.clone()),
+            }
+            return
+        }
+    }
+}
+
+priv fn record_file_edit(path: str, added: u64, mut edited: Vec<MigrateFileEdit>) {
+    for i in 0u64..edited.len() {
+        if edited[i].path == path {
+            edited[i] = MigrateFileEdit { path: path.clone(), replacements: edited[i].replacements + added }
+            return
+        }
+    }
+    edited.push(MigrateFileEdit { path: path.clone(), replacements: added })
+}
+
+/// Resolves a `blood check --json` diagnostic file path.
+/// When inside a Blood workspace, resolves relative to `ws_root` FIRST (matching Blood v0.0.26's
+/// workspace-root-relative diagnostics like `discord/src/lib.blood`, preventing a nested
+/// `discord/discord/src/lib.blood` from shadowing the real file!), then falls back to `pkg_dir`.
+priv fn resolve_diag_file(pkg_dir: str, ws_root_opt: Option<str>, raw_file: str) -> Option<str> needs { std.sys.Fs } {
+    if std.path.is_abs_in(std.path.host_flavor(), raw_file) {
+        return try { Option.Some(std.sys.Fs.resolve(raw_file)?) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    if ws_root_opt is Option.Some(ws_root) {
+        let from_ws = path_join(ws_root, raw_file)
+        let ws_exists = try { std.sys.Fs.exists(from_ws)? } catch { std.sys.IoError { .. } => false }
+        if ws_exists {
+            return try { Option.Some(std.sys.Fs.resolve(from_ws)?) } catch { std.sys.IoError { .. } => Option.None }
+        }
+    }
+    let direct = path_join(pkg_dir, raw_file)
+    let direct_exists = try { std.sys.Fs.exists(direct)? } catch { std.sys.IoError { .. } => false }
+    if direct_exists {
+        return try { Option.Some(std.sys.Fs.resolve(direct)?) } catch { std.sys.IoError { .. } => Option.None }
+    }
+    Option.None
+}
+
+/// Runs `bloodpool rename -n <scope>.<pkg> [./path]`:
+/// - `--dry-run`: plans deterministic edits to `package.blood`, `namespace` declarations, and `README.md`.
+/// - Default (apply): writes edits atomically, runs `blood check --all-errors --json` in a bounded
+///   compiler-guided loop to rewrite compiler-confirmed unbound `<old_name>.*` references, runs
+///   `blood test` (accepting 0-test packages cleanly with a warning), and rolls back EVERY modified
+///   file atomically BEFORE formatting diagnostics (guarding against concurrent edits & UTF-8 traps!).
+pub fn run_rename(args: RenameArgs) -> MigrateNameReport needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let findings: Vec<bloodpool.core.Finding> = []
+    let edited: Vec<MigrateFileEdit> = []
+    let blood_bin = std.sys.Env.var("BLOOD_BIN") ?? "blood"
+    let target_new_name = args.new_name.clone()
+
+    if !(bloodpool.core.validate_package_name(target_new_name) is .ValidTwoSegment { .. }) {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "invalid_target_name",
+            message: "target name '${target_new_name}' is not a valid two-segment `<scope>.<pkg>` package name",
+            hint: "pass `-n <scope>.<pkg>` using lowercase ASCII words (e.g. `bloodpool rename -n alice.discord`)",
+        })
+        return failed_rename_report(false, args.from_name, target_new_name, edited, findings)
+    }
+
+    let pkg_dir = std.sys.Fs.resolve(args.target)?
+    let ws_root_opt = find_workspace_root_for(pkg_dir)
+    verbose_log(args.global, "renaming package in ${pkg_dir} -> ${target_new_name}")
+
+    let manifest_raw = path_join(pkg_dir, "package.blood")
+    if !std.sys.Fs.exists(manifest_raw)? {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "missing_manifest",
+            message: "no package.blood found in '${pkg_dir}'",
+            hint: "run inside a Blood package directory or pass its path",
+        })
+        return failed_rename_report(false, args.from_name, target_new_name, edited, findings)
+    }
+    let manifest_path = std.sys.Fs.resolve(manifest_raw)?
+    let manifest_is_reg = try { is_regular_package_marker(manifest_raw)? } catch { std.sys.IoError { .. } => false }
+    if !path_within_root(manifest_path, pkg_dir) || !manifest_is_reg {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "manifest_escapes_package",
+            message: "manifest '${manifest_raw}' must be a regular file confined inside '${pkg_dir}'",
+            hint: "do not symlink package.blood outside the package directory",
+        })
+        return failed_rename_report(false, args.from_name, target_new_name, edited, findings)
+    }
+
+    let manifest_orig = std.sys.Fs.read(manifest_path)?
+    let manifest_text = try { std.text.from_utf8(manifest_orig)? } catch {
+        std.Malformed { .. } => {
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "invalid_utf8_manifest",
+                message: "manifest '${manifest_path}' is not valid UTF-8",
+                hint: "save package.blood as valid UTF-8 before renaming",
+            })
+            return failed_rename_report(false, args.from_name, target_new_name, edited, findings)
+        }
+    }
+
+    let pkg_info = bloodpool.core.parse_package_manifest(manifest_text)
+    let old_name = if args.from_name.len() > 0u64 { args.from_name.clone() } else { pkg_info.name.clone() }
+
+    if old_name.len() == 0u64 || old_name == target_new_name {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "nothing_to_migrate",
+            message: "package is already named '${old_name}' or has no declared name",
+            hint: "pass a different `-n <scope>.<pkg>` name",
+        })
+        return failed_rename_report(false, old_name, target_new_name, edited, findings)
+    }
+
+    let Option.Some(new_manifest) = bloodpool.core.patch_package_name(manifest_text, old_name, target_new_name) else {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "manifest_patch_failed",
+            message: "could not patch `Package.name` from '${old_name}' to '${target_new_name}' in package.blood",
+            hint: "verify package.blood declares `name: \"${old_name}\"`",
+        })
+        return failed_rename_report(false, old_name, target_new_name, edited, findings)
+    }
+
+    if !is_confined_rel_subpath(pkg_info.src_dir) {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "source_escapes_package",
+            message: "declared `src: \"${pkg_info.src_dir}\"` escapes package directory",
+            hint: "fix `src:` in package.blood before running `bloodpool rename`",
+        })
+        return failed_rename_report(false, old_name, target_new_name, edited, findings)
+    }
+    let src_root = if pkg_info.src_dir == "." { pkg_dir.clone() } else { path_join(pkg_dir, pkg_info.src_dir) }
+    let resolved_src = std.sys.Fs.resolve(src_root)?
+    if !path_within_root(resolved_src, pkg_dir) {
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "source_escapes_package",
+            message: "resolved `src:` path escapes package directory",
+            hint: "do not symlink `src:` outside the package directory",
+        })
+        return failed_rename_report(false, old_name, target_new_name, edited, findings)
+    }
+
+    let blood_files: Vec<str> = []
+    collect_all_blood_paths(resolved_src, pkg_dir, 0u64, mut blood_files, mut findings)
+    let has_scan_err = for f in findings { if f.severity == "error" { break true } } else { false }
+    if has_scan_err {
+        return failed_rename_report(false, old_name, target_new_name, edited, findings)
+    }
+
+    // Plan initial deterministic edits (`package.blood`, `namespace` declarations, `README.md`)
+    let backups: Vec<FileBackup> = [FileBackup { path: manifest_path.clone(), orig_bytes: manifest_orig }]
+    let new_contents: Vec<(str, str)> = [(manifest_path.clone(), new_manifest)]
+    edited.push(MigrateFileEdit { path: manifest_path, replacements: 1u64 })
+
+    for bf in blood_files {
+        let orig = std.sys.Fs.read(bf)?
+        let txt = try { std.text.from_utf8(orig)? } catch {
+            std.Malformed { .. } => {
+                findings.push(bloodpool.core.Finding {
+                    severity: "error",
+                    code: "invalid_utf8_source",
+                    message: "source file '${bf}' is not valid UTF-8",
+                    hint: "save all `.blood` files as UTF-8",
+                })
+                return failed_rename_report(false, old_name, target_new_name, edited, findings)
+            }
+        }
+        let (rewritten, n) = bloodpool.core.rewrite_source_namespace(txt, old_name, target_new_name)
+        if n > 0u64 {
+            backups.push(FileBackup { path: bf.clone(), orig_bytes: orig })
+            new_contents.push((bf.clone(), rewritten))
+            edited.push(MigrateFileEdit { path: bf.clone(), replacements: n })
+        }
+    }
+
+    let readme_raw = path_join(pkg_dir, "README.md")
+    if std.sys.Fs.exists(readme_raw)? {
+        let readme_path = std.sys.Fs.resolve(readme_raw)?
+        let readme_is_reg = try { is_regular_package_marker(readme_raw)? } catch { std.sys.IoError { .. } => false }
+        if !path_within_root(readme_path, pkg_dir) || !readme_is_reg {
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "readme_escapes_package",
+                message: "README.md ('${readme_raw}') must be a regular file confined inside '${pkg_dir}'",
+                hint: "remove symlinks pointing outside the package directory before renaming",
+            })
+            return failed_rename_report(false, old_name, target_new_name, edited, findings)
+        }
+        let r_orig = std.sys.Fs.read(readme_path)?
+        let r_txt_opt: Option<str> = try { Option.Some(std.text.from_utf8(r_orig)?) } catch { std.Malformed { .. } => Option.None }
+        if r_txt_opt is Option.Some(r_txt) {
+            let (r_new, rn) = bloodpool.core.rewrite_readme_install_hints(r_txt, old_name, target_new_name)
+            if rn > 0u64 {
+                backups.push(FileBackup { path: readme_path.clone(), orig_bytes: r_orig })
+                new_contents.push((readme_path.clone(), r_new))
+                edited.push(MigrateFileEdit { path: readme_path, replacements: rn })
+            }
+        }
+    }
+
+    if args.dry_run {
+        return MigrateNameReport {
+            schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None,
+            applied: false, rolled_back: false,
+            old_name, new_name: target_new_name, edited_files: edited, findings,
+        }
+    }
+
+    // Apply initial edits with rollback on partial write failure!
+    let written_count: u64 = 0u64
+    for pair in new_contents {
+        let p_bytes = std.bytes.of_str(pair.1)
+        let write_err: Option<std.sys.IoError> = try {
+            std.sys.Fs.write(pair.0, p_bytes)?
+            Option.None
+        } catch {
+            e => Option.Some(e)
+        }
+        if write_err is Option.Some(std.sys.IoError { kind, path }) {
+            let restored = restore_backups(backups.view_of(), written_count + 1u64, mut findings)
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "migrate_write_failed",
+                message: "failed to write '${path}': ${kind}",
+                hint: if restored { "modified files were restored" } else { "some files could not be restored; check version control" },
+            })
+            return failed_rename_report(restored, old_name, target_new_name, edited, findings)
+        }
+        set_backup_written(pair.0, p_bytes, mut backups)
+        written_count += 1u64
+    }
+
+    let env_keys: [str; 1] = ["BLOOD_TOOLCHAIN"]
+    let env_vals: [str; 1] = ["local"]
+    let child_env = Option.Some(child_env_allowlisted(env_keys, env_vals))
+
+    // Compiler-guided fixpoint pass: run `blood check --all-errors --json`, rewriting ONLY
+    // compiler-confirmed unbound `<old_name>` sites. Keep raw `last_chk_out` so we NEVER format
+    // diagnostics before rolling back!
+    let check_passed = false
+    let last_chk_out: Option<std.sys.Output> = Option.None
+    for _ in 0u64..MAX_COMPILER_GUIDED_PASSES {
+        verbose_log(args.global, "running `blood check --all-errors --json` in ${pkg_dir}")
+        let chk_res: (Option<std.sys.Output>, Option<std.sys.IoError>) = try {
+            (Option.Some(run_cmd(blood_bin, ["check", "--all-errors", "--json"], pkg_dir, child_env, 180u64)?), Option.None)
+        } catch {
+            e => (Option.None, Option.Some(e))
+        }
+        if chk_res.1 is Option.Some(std.sys.IoError { kind, path }) {
+            let restored = restore_backups(backups.view_of(), backups.len(), mut findings)
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "post_migrate_check_io_error",
+                message: "failed to execute `blood check` (${path}): ${kind}",
+                hint: if restored { "all modified files were restored; verify BLOOD_BIN/blood is installed" } else { "some files could not be restored; check version control" },
+            })
+            return failed_rename_report(restored, old_name, target_new_name, edited, findings)
+        }
+        let Option.Some(chk_out) = chk_res.0 else {
+            let restored = restore_backups(backups.view_of(), backups.len(), mut findings)
+            return failed_rename_report(restored, old_name, target_new_name, edited, findings)
+        }
+        if exit_code_of(chk_out.status) == 0u8 {
+            check_passed = true
+            break
+        }
+        last_chk_out = Option.Some(chk_out.clone())
+
+        let sites = bloodpool.core.parse_unbound_package_sites(chk_out.stdout, old_name)
+        if sites.len() == 0u64 {
+            break
+        }
+
+        let unique_files: Vec<str> = []
+        let resolved_sites: Vec<bloodpool.core.UnboundRefSite> = []
+        for s in sites {
+            if resolve_diag_file(pkg_dir, ws_root_opt, s.file) is Option.Some(rf) {
+                if !path_within_root(rf, pkg_dir) { continue }
+                resolved_sites.push(bloodpool.core.UnboundRefSite { file: rf.clone(), line: s.line, col: s.col })
+                let seen = for uf in unique_files { if uf == rf { break true } } else { false }
+                if !seen { unique_files.push(rf) }
+            }
+        }
+        if resolved_sites.len() == 0u64 {
+            break
+        }
+
+        let pass_rewrites: u64 = 0u64
+        for uf in unique_files {
+            let file_sites: Vec<bloodpool.core.UnboundRefSite> = []
+            for rs in resolved_sites {
+                if rs.file == uf { file_sites.push(rs.clone()) }
+            }
+            let cur_bytes = try { std.sys.Fs.read(uf)? } catch { std.sys.IoError { .. } => [] }
+            if cur_bytes.len() == 0u64 { continue }
+            let cur_txt_opt: Option<str> = try { Option.Some(std.text.from_utf8(cur_bytes)?) } catch { std.Malformed { .. } => Option.None }
+            let Option.Some(cur_txt) = cur_txt_opt else { continue }
+            let (patched_txt, replaced) = bloodpool.core.apply_compiler_guided_rewrites(
+                cur_txt, file_sites.view_of(), old_name, target_new_name,
+            )
+            if replaced > 0u64 {
+                let target_head = target_new_name.split(".")[0u64].clone()
+                if bloodpool.core.source_has_target_head_identifier(cur_txt, target_head) {
+                    let restored = restore_backups(backups.view_of(), backups.len(), mut findings)
+                    findings.push(bloodpool.core.Finding {
+                        severity: "error",
+                        code: "target_scope_shadowed_by_local",
+                        message: "file '${uf}' contains a local binding named '${target_head}', which would shadow rewritten `${target_new_name}.*` references",
+                        hint: "rename local variables/parameters named '${target_head}' in '${uf}' before running `bloodpool rename`",
+                    })
+                    return failed_rename_report(restored, old_name, target_new_name, edited, findings)
+                }
+            }
+            if replaced > 0u64 {
+                let patched_bytes = std.bytes.of_str(patched_txt)
+                // Record original backup keeping the last successful on-disk baseline (`cur_bytes`) BEFORE writing,
+                // updating `written_bytes` to `patched_bytes` ONLY after `Fs.write` succeeds!
+                ensure_backup_recorded(uf, cur_bytes, cur_bytes, mut backups)
+                let w_err: Option<std.sys.IoError> = try {
+                    std.sys.Fs.write(uf, patched_bytes)?
+                    Option.None
+                } catch {
+                    e => Option.Some(e)
+                }
+                if w_err is Option.Some(std.sys.IoError { kind, path }) {
+                    let restored = restore_backups(backups.view_of(), backups.len(), mut findings)
+                    findings.push(bloodpool.core.Finding {
+                        severity: "error", code: "migrate_write_failed",
+                        message: "failed to write '${path}': ${kind}",
+                        hint: if restored { "all modified files were restored" } else { "check version control" },
+                    })
+                    return failed_rename_report(restored, old_name, target_new_name, edited, findings)
+                }
+                set_backup_written(uf, patched_bytes, mut backups)
+                record_file_edit(uf, replaced, mut edited)
+                pass_rewrites += replaced
+            }
+        }
+        if pass_rewrites == 0u64 { break }
+    }
+
+    if !check_passed {
+        // Restore ALL backups FIRST before formatting any diagnostic snippet!
+        let restored = restore_backups(backups.view_of(), backups.len(), mut findings)
+        let last_chk_err = match last_chk_out {
+            Option.Some(o) => first_nonempty_output(o)
+            Option.None => "blood check did not succeed"
+        }
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "post_migrate_check_failed",
+            message: "`blood check` failed after renaming '${old_name}' -> '${target_new_name}': ${last_chk_err}",
+            hint: if restored { "all modified files were atomically restored" } else { "some files could not be restored; check findings above" },
+        })
+        return failed_rename_report(restored, old_name, target_new_name, edited, findings)
+    }
+
+    // Verify full test suite with `blood test` — roll back BEFORE formatting on BOTH IoError and test failure!
+    verbose_log(args.global, "verifying package tests with `blood test`")
+    let test_res: (Option<std.sys.Output>, Option<std.sys.IoError>) = try {
+        (Option.Some(run_cmd(blood_bin, ["test"], pkg_dir, child_env, 180u64)?), Option.None)
+    } catch {
+        e => (Option.None, Option.Some(e))
+    }
+    if test_res.1 is Option.Some(std.sys.IoError { kind, path }) {
+        let restored = restore_backups(backups.view_of(), backups.len(), mut findings)
+        findings.push(bloodpool.core.Finding {
+            severity: "error",
+            code: "post_migrate_test_io_error",
+            message: "failed to execute `blood test` (${path}): ${kind}",
+            hint: if restored { "all modified files were restored; verify BLOOD_BIN/blood is installed" } else { "some files could not be restored; check version control" },
+        })
+        return failed_rename_report(restored, old_name, target_new_name, edited, findings)
+    }
+    let Option.Some(test_out) = test_res.0 else {
+        let restored = restore_backups(backups.view_of(), backups.len(), mut findings)
+        return failed_rename_report(restored, old_name, target_new_name, edited, findings)
+    }
+    let t_code = exit_code_of(test_out.status)
+    if t_code != 0u8 {
+        if is_zero_tests_output(t_code, test_out.stdout, test_out.stderr) {
+            findings.push(bloodpool.core.Finding {
+                severity: "warning",
+                code: "no_tests",
+                message: "package has 0 discovered tests (`blood test` found no matching tests); `blood check` passed cleanly",
+                hint: "consider adding unit tests to verify runtime behavior",
+            })
+        } else {
+            let restored = restore_backups(backups.view_of(), backups.len(), mut findings)
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "post_migrate_test_failed",
+                message: "`blood test` failed after renaming '${old_name}' -> '${target_new_name}': ${first_nonempty_output(test_out)}",
+                hint: if restored { "all modified files were atomically restored" } else { "some files could not be restored; check findings above" },
+            })
+            return failed_rename_report(restored, old_name, target_new_name, edited, findings)
+        }
+    }
+
+    MigrateNameReport {
+        schema_version: 1u64, ok: true, exit_code: 0u8, error: Option.None,
+        applied: true, rolled_back: false,
+        old_name, new_name: target_new_name, edited_files: edited, findings,
+    }
+}
