@@ -195,6 +195,69 @@ priv struct ApprovalDelta {
     pub pinned_hash: str = ""
 }
 
+@derive(std.Json)
+priv struct NativeAddErrEnvelope {
+    pub error: str = ""
+}
+
+/// Extracts capability names missing from the consumer package's own `Package.caps` ceiling when
+/// native `blood pkg add` fails with `"own caps ceiling does not include '.<Cap>'"`.
+/// Returns an empty vector for any unrelated `blood pkg add` error.
+pub fn extract_ceiling_missing_caps(
+    raw_output: str,
+    project_info: bloodpool.core.PackageInfo,
+    requested_caps: [str],
+) -> Vec<str> {
+    let decoded: Option<NativeAddErrEnvelope> = try {
+        Option.Some(std.json.decode<NativeAddErrEnvelope>(raw_output.trim())?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let err_txt = match decoded {
+        Option.Some(env) if env.error.len() > 0u64 => env.error
+        _ => raw_output.clone()
+    }
+    let marker = "own caps ceiling does not include '"
+    let mlen = marker.len()
+    let n = err_txt.len()
+    let found_marker = false
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i + mlen <= n {
+        if bytes_match_at_cli(err_txt, i, marker) {
+            found_marker = true
+            let s = i + mlen
+            if s < n && err_txt.byte(s) == '.' { s += 1u64 }
+            let e = s
+            while e < n && err_txt.byte(e) != '\'' { e += 1u64 }
+            if e > s && e < n {
+                let cap = err_txt[s..e].trim()
+                if is_valid_cap_ident(cap) && !str_in_slice(out.view_of(), cap) {
+                    out.push(cap)
+                }
+            }
+            i = if e < n { e + 1u64 } else { n }
+        } else {
+            i += 1u64
+        }
+    }
+    if !found_marker {
+        return []
+    }
+    if project_info.has_caps {
+        for rc in requested_caps {
+            let trimmed = rc.trim()
+            if is_valid_cap_ident(trimmed)
+                && !str_in_slice(project_info.caps.view_of(), trimmed)
+                && !str_in_slice(out.view_of(), trimmed)
+            {
+                out.push(trimmed)
+            }
+        }
+    }
+    out
+}
+
 /// Builds POSIX-quoted human-approval `argv` and formatted shell command strictly for exit-3
 /// consent (`requires_human: true`). Preserves `--json` and custom `--registry` when set, pins
 /// registry approvals to the exact audited `<scope>.<pkg>@<ver>` + `--hash`, and intentionally
@@ -1803,10 +1866,71 @@ pub fn run_add(args: AddArgs) -> AddReport needs {
             )
         }
         let restored = rb_ok && rb_did
+        let raw_err_out = first_nonempty_output(add_out)
+        let ceiling_caps = if rb_ok {
+            extract_ceiling_missing_caps(raw_err_out, project_info, requested_caps.view_of())
+        } else {
+            []
+        }
+        if ceiling_caps.len() > 0u64 {
+            let dot_parts: Vec<str> = []
+            let needed_caps: Vec<str> = []
+            for c in ceiling_caps {
+                dot_parts.push(".${c}")
+                if !str_in_slice(needed_caps.view_of(), c) { needed_caps.push(c.clone()) }
+            }
+            for rc in requested_caps {
+                if !str_in_slice(needed_caps.view_of(), rc) { needed_caps.push(rc.clone()) }
+            }
+            let dot_caps = std.text.join(dot_parts, ", ")
+            let missing_direct_caps = compute_missing_caps(needed_caps.view_of(), args.caps.view_of())
+            let (app_argv, app_cmd) = build_approval_argv(
+                args,
+                ApprovalDelta {
+                    missing_caps: missing_direct_caps.clone(),
+                    needs_ffi: requires_ffi && !args.allow_ffi,
+                    needs_recent: needs_recent_approval,
+                    pinned_spec: pinned_spec.clone(),
+                    pinned_hash: eff_expected_hash.clone(),
+                },
+            )
+            let proj_lbl = if project_info.name.len() > 0u64 { project_info.name.clone() } else { "current package" }
+            let manifest_edits: Vec<str> = [
+                "${expected_manifest_rel}: add ${dot_caps} to Package.caps (current package capability ceiling does not permit granting ${dot_caps} to '${pkg_name}')",
+            ]
+            findings.push(bloodpool.core.Finding {
+                severity: "error",
+                code: "caps_ceiling_exceeded",
+                message: "cannot grant ${dot_caps} to '${pkg_name}': package '${proj_lbl}' own Package.caps ceiling in ${expected_manifest_rel} does not include ${dot_caps}",
+                hint: "add ${dot_caps} to Package.caps in ${expected_manifest_rel}, then approve explicitly via: ${app_cmd}",
+            })
+            if needs_recent_approval {
+                for ce in cooldown_releases {
+                    let role = if ce.direct { "direct release" } else { "transitive dependency" }
+                    findings.push(bloodpool.core.Finding {
+                        severity: "error",
+                        code: "release_in_cooldown",
+                        message: "${role} '${ce.blood_name}@${ce.version}' is within its 24h post-publish cooldown (expires ${ce.cooldown_until_utc})",
+                        hint: "wait until ${ce.cooldown_until_utc} or explicitly approve with `--allow-recent` on an exact pinned version",
+                    })
+                }
+            }
+            let err = first_error_detail(findings.view_of(), "caps_ceiling_exceeded", "package capability ceiling exceeded")
+            return AddReport {
+                schema_version: 1u64, ok: false, exit_code: 3u8, error: err, code: "caps_ceiling_exceeded",
+                spec: args.spec.clone(), package_name: pkg_name, version: pkg_version, version_floor: floor,
+                tree_hash: eff_expected_hash, commit: expected_commit_sha, lock_path, dry_run: args.dry_run,
+                rolled_back: restored, requires_human: true, caps_unrestricted, requested_caps,
+                missing_caps: missing_direct_caps, requires_ffi, required_authority: [], required_grants: [],
+                required_manifest_edits: manifest_edits, required_callbacks: [], cooldown_releases,
+                grants_target, approval_argv: app_argv, approval_command: app_cmd,
+                authority_detail: raw_err_out, findings,
+            }
+        }
         findings.push(bloodpool.core.Finding {
             severity: "error",
             code: "blood_pkg_add_failed",
-            message: "`blood pkg add` failed (native exit ${add_code}): ${first_nonempty_output(add_out)}",
+            message: "`blood pkg add` failed (native exit ${add_code}): ${raw_err_out}",
             hint: if effective_dry_run {
                 "dry-run failed without modifying project files"
             } else if !rb_ok {

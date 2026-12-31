@@ -947,6 +947,20 @@ test "P1-B registry search, info, publish status, auth, full-graph cooldown fail
             assert avcs.ok && avcs.vcs_accounts.len() == 1u64 && avcs.vcs_accounts[0u64].id == 11i64
             let avis = run_auth(AuthCliArgs { subcommand_path: ["auth", "vcs", "visibility"], positionals: ["11", "public"], global: GlobalCliOpts {} })
             assert avis.ok && avis.vcs_accounts.len() == 1u64 && avis.vcs_accounts[0u64].is_public
+
+            // Consumer Package.caps ceiling diagnostic extractor surfaces all missing ceiling caps cleanly
+            // and ignores unrelated native `blood pkg add` failures!
+            let zero_cap_proj = bloodpool.core.parse_package_manifest("Package { name: \"acme.app\" version: \"0.1.0\" caps: [] }")
+            let ceil_json = "{\"ok\":false,\"code\":\"error\",\"exit_code\":1,\"command\":\"add\",\"error\":\"package.blood: cannot grant 'bluet.reedsolomon' capability '.Scheduler': package 'acme.app' own caps ceiling does not include '.Scheduler'\"}"
+            let c_one = extract_ceiling_missing_caps(ceil_json, zero_cap_proj, ["Scheduler"])
+            assert c_one.len() == 1u64 && c_one[0u64] == "Scheduler"
+            let c_multi = extract_ceiling_missing_caps(ceil_json, zero_cap_proj, ["Scheduler", "Fs"])
+            assert c_multi.len() == 2u64 && c_multi[0u64] == "Scheduler" && c_multi[1u64] == "Fs"
+            let partial_proj = bloodpool.core.parse_package_manifest("Package { name: \"acme.app\" version: \"0.1.0\" caps: [.Fs] }")
+            let c_part = extract_ceiling_missing_caps(ceil_json, partial_proj, ["Scheduler", "Fs"])
+            assert c_part.len() == 1u64 && c_part[0u64] == "Scheduler"
+            let unrelated = "{\"ok\":false,\"code\":\"error\",\"exit_code\":1,\"error\":\"network timeout\"}"
+            assert extract_ceiling_missing_caps(unrelated, zero_cap_proj, ["Scheduler"]).len() == 0u64
             // Requesting `private` while stub returns `is_public: true` MUST fail closed!
             let avis_bad = run_auth(AuthCliArgs { subcommand_path: ["auth", "vcs", "visibility"], positionals: ["11", "private"], global: GlobalCliOpts {} })
             assert !avis_bad.ok && avis_bad.error is Option.Some(vbe) && vbe.code == "invalid_vcs_visibility_response"
