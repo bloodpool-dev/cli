@@ -561,8 +561,9 @@ test "semver length+lex prerelease compare, prefix families, and POSIX shell quo
     assert !names_share_prefix_family("bluet.foo", "bluet.bar")
     assert !names_share_prefix_family("bluet.foo", "bluet.foo")
 
-    assert official_blood_packages().len() == 128u64
+    assert official_blood_packages().len() == 131u64
     assert is_official_blood_package("csv") && is_official_blood_package("sql.pg")
+    assert is_official_blood_package("s3.sigv4") && is_official_blood_package("epub") && is_official_blood_package("bibtex")
     assert is_official_blood_package("mcp.http") && is_official_blood_package("crypto.awslc") && is_official_blood_package("text.font")
     assert !is_official_blood_package("crypto.openssl") && !is_official_blood_package("tls.openssl")
     assert !is_official_blood_package("sql.nonexistent") && is_under_official_head("sql.nonexistent")
@@ -670,6 +671,9 @@ test "P0 regression: multi-byte UTF-8 outside strings never traps source_lint, a
     }
     assert wrap.contains("*://*)") && wrap.contains("https://*)") && wrap.contains("*@*:*)")
     assert wrap.contains("exec \"/usr/bin/git\"") && wrap.contains("github.com|gitlab.com")
+    assert OFFICIAL_BLOOD_CATALOG_VERSION == "0.0.30"
+    assert official_blood_packages().len() == 131u64
+    assert is_official_blood_package("s3.sigv4") && is_official_blood_package("epub") && is_official_blood_package("bibtex")
     assert render_hardened_git_wrapper("git", ["github.com"], "x") is Option.None
     assert render_hardened_git_wrapper("/usr/bin/git", ["evil;id"], "x") is Option.None
     assert is_confined_rel_subpath("pkg/core") && !is_confined_rel_subpath("../escape") && !is_confined_rel_subpath("/abs")

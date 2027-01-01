@@ -2,7 +2,7 @@
 
 Official open-source CLI for **[Bloodpool](https://bloodpool.dev)** — the author-authenticated, capability-audited, VCS-agnostic package registry for the [Blood](https://github.com/anomalyco/blood) programming language.
 
-Written 100% in pure Blood (`v0.0.28`), dogfooding official Blood `std/cli` & `semver` plus verified zero-capability packages from `https://bloodpool.dev` (`bluet.blood_manifest`, `bluet.shellquote`).
+Written 100% in pure Blood (`v0.0.30`), dogfooding official Blood `std/cli` & `semver` plus verified zero-capability packages from `https://bloodpool.dev` (`bluet.blood_manifest`, `bluet.shellquote`).
 
 ## Install
 
@@ -24,7 +24,7 @@ brew install bloodpool-dev/tap/bloodpool
 
 Includes `bloodpool`, `bp` short alias, and native Bash, Zsh, and Fish completions.
 
-### Build from source (Blood `v0.0.28`)
+### Build from source (Blood `v0.0.30`)
 
 ```sh
 git clone https://github.com/bloodpool-dev/cli.git

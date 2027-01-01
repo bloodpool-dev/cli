@@ -18,7 +18,7 @@ pub struct NameCheckReport {
 }
 
 /// Executes `bloodpool name check <candidate>` locally against Blood external fetch rules,
-/// compiler-reserved builtin heads, the 128-entry Blood `0.0.28` official package catalog,
+/// compiler-reserved builtin heads, the 131-entry Blood `0.0.30` official package catalog,
 /// Windows device names, and Bloodpool's two-segment `<scope>.<pkg>` policy.
 pub fn run_name_check(args: NameCheckCliArgs) -> NameCheckReport {
     let norm: Option<str> = if args.github_handle.len() > 0u64 {

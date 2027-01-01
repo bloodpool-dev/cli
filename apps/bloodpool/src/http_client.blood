@@ -338,23 +338,10 @@ pub layer RegistryHttp.Curl: RegistryHttp needs { std.sys.Dns, std.sys.Env, std.
     }
 }
 
-/// Percent-encodes an arbitrary UTF-8 string for a single URL query parameter (RFC 3986 unreserved).
+/// Percent-encodes an arbitrary UTF-8 string for a single URL query parameter (RFC 3986 unreserved)
+/// via Blood's official SIMD-vectorized `std.enc.percent_encode`.
 pub fn url_encode_query_cli(s: str) -> str {
-    let hex: [u8; 16] = b"0123456789ABCDEF"
-    let out: Vec<u8> = []
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-            || b == '-' || b == '_' || b == '.' || b == '~'
-        if unreserved {
-            out.push(b)
-        } else {
-            out.push('%')
-            out.push(hex[(b >> 4u8).to_u64()])
-            out.push(hex[(b & 0x0fu8).to_u64()])
-        }
-    }
-    std.text.from_utf8_lossy(out.view_of())
+    std.enc.percent_encode(std.bytes.of_str(s).view_of(), std.enc.PercentSet.Component)
 }
 
 @derive(std.Json)

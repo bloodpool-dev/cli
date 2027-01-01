@@ -17,17 +17,17 @@ priv const PKG_BUILTIN_HEADS: [str; 35] = [
     "f16", "f32", "f64",
 ]
 
-/// Exact 92 official first-party `.Blood` package head segments from `blood 0.0.28 pkg search --json`.
-priv const OFFICIAL_PKG_HEADS: [str; 92] = [
-    "abi", "ansi", "arrow", "audio", "binfmt", "bitmap", "blas", "blood_core", "bls", "brotli",
-    "bsqlite", "cache", "cbor", "color", "config", "crypto", "csv", "decimal", "diff", "ffv1",
-    "flac", "fuzzy", "gguf", "git", "gpu", "grammar", "graph", "grpc", "html", "http", "image",
-    "jni", "jsonrpc", "jwt", "kmeans", "kv", "kzg", "log", "lua", "lz4", "materials", "math", "mcp",
-    "md", "merkle", "mermaid", "metrics", "motion", "msgpack", "noise", "objc", "otel", "parquet",
-    "pdf", "pg", "pool", "proto", "pty", "quic", "ratelimit", "rational", "redis", "regex",
-    "schedule", "secp256k1", "semver", "shader", "sketch", "snappy", "sql", "svg", "syntax", "tar",
-    "terminal", "text", "time", "timeline", "tls", "toml", "tree_sitter", "trie", "tui", "ui",
-    "uint", "verify", "vt", "walk", "watch", "xml", "xz", "yaml", "zip",
+/// Exact 95 official first-party `.Blood` package head segments from `blood 0.0.30 pkg search --json`.
+priv const OFFICIAL_PKG_HEADS: [str; 95] = [
+    "abi", "ansi", "arrow", "audio", "bibtex", "binfmt", "bitmap", "blas", "blood_core", "bls",
+    "brotli", "bsqlite", "cache", "cbor", "color", "config", "crypto", "csv", "decimal", "diff",
+    "epub", "ffv1", "flac", "fuzzy", "gguf", "git", "gpu", "grammar", "graph", "grpc", "html",
+    "http", "image", "jni", "jsonrpc", "jwt", "kmeans", "kv", "kzg", "log", "lua", "lz4",
+    "materials", "math", "mcp", "md", "merkle", "mermaid", "metrics", "motion", "msgpack", "noise",
+    "objc", "otel", "parquet", "pdf", "pg", "pool", "proto", "pty", "quic", "ratelimit", "rational",
+    "redis", "regex", "s3", "schedule", "secp256k1", "semver", "shader", "sketch", "snappy", "sql",
+    "svg", "syntax", "tar", "terminal", "text", "time", "timeline", "tls", "toml", "tree_sitter",
+    "trie", "tui", "ui", "uint", "verify", "vt", "walk", "watch", "xml", "xz", "yaml", "zip",
 ]
 
 /// Windows DOS device names refused by Blood's `pkg_name.blood` (ASCII lowercase form).
@@ -84,26 +84,27 @@ priv fn is_windows_device(seg: str) -> bool {
 }
 
 /// Blood toolchain version for the embedded official `.Blood` package catalog snapshot.
-pub const OFFICIAL_BLOOD_CATALOG_VERSION: str = "0.0.28"
+pub const OFFICIAL_BLOOD_CATALOG_VERSION: str = "0.0.30"
 
-/// Exact 128 official first-party `.Blood` package names from `blood 0.0.28 pkg search --json`.
+/// Exact 131 official first-party `.Blood` package names from `blood 0.0.30 pkg search --json`.
 /// Separated from `OFFICIAL_PKG_HEADS` so unknown sub-names under an official head (e.g.
 /// `sql.nonexistent`) fail closed instead of pretending to exist or falling back to registry scopes.
-priv const OFFICIAL_BLOOD_PACKAGES: [str; 128] = [
-    "abi", "ansi", "arrow", "audio", "audio.sfx", "binfmt", "bitmap", "blas", "blas.cblas",
-    "blood_core", "bls", "brotli", "bsqlite", "bsqlite.cabi", "cache", "cbor", "color", "config",
-    "crypto", "crypto.awslc", "csv", "decimal", "diff", "ffv1", "flac", "fuzzy", "gguf", "git",
-    "git.config", "gpu", "grammar", "graph", "grpc", "html", "http", "http.h3", "http.tls", "image",
-    "image.cabi", "jni", "jsonrpc", "jwt", "kmeans", "kv", "kzg", "log", "lua", "lz4", "materials",
-    "math", "math.tex", "mcp", "mcp.client", "mcp.events", "mcp.http", "mcp.oauth", "mcp.process",
-    "mcp.skills", "mcp.stdio", "mcp.tasks", "mcp.testing", "md", "merkle", "mermaid", "metrics",
-    "motion", "msgpack", "noise", "objc", "otel", "otel.grpc", "otel.http", "parquet", "pdf", "pg",
-    "pool", "proto", "proto.gen", "pty", "quic", "ratelimit", "rational", "redis", "regex",
-    "schedule", "secp256k1", "semver", "shader", "sketch", "snappy", "sql", "sql.pg", "sql.sqlite",
-    "svg", "syntax", "tar", "terminal", "text.font", "time", "timeline", "tls", "tls.awslc",
-    "tls.io", "toml", "tree_sitter", "trie", "tui", "ui", "ui.android", "ui.app", "ui.authority",
-    "ui.desktop", "ui.doc", "ui.handoff", "ui.render_plan", "ui.terminal", "ui.tokens", "ui.web",
-    "uint", "verify", "vt", "walk", "watch", "watch.cabi", "xml", "xz", "yaml", "zip",
+priv const OFFICIAL_BLOOD_PACKAGES: [str; 131] = [
+    "abi", "ansi", "arrow", "audio", "audio.sfx", "bibtex", "binfmt", "bitmap", "blas",
+    "blas.cblas", "blood_core", "bls", "brotli", "bsqlite", "bsqlite.cabi", "cache", "cbor",
+    "color", "config", "crypto", "crypto.awslc", "csv", "decimal", "diff", "epub", "ffv1", "flac",
+    "fuzzy", "gguf", "git", "git.config", "gpu", "grammar", "graph", "grpc", "html", "http",
+    "http.h3", "http.tls", "image", "image.cabi", "jni", "jsonrpc", "jwt", "kmeans", "kv", "kzg",
+    "log", "lua", "lz4", "materials", "math", "math.tex", "mcp", "mcp.client", "mcp.events",
+    "mcp.http", "mcp.oauth", "mcp.process", "mcp.skills", "mcp.stdio", "mcp.tasks", "mcp.testing",
+    "md", "merkle", "mermaid", "metrics", "motion", "msgpack", "noise", "objc", "otel",
+    "otel.grpc", "otel.http", "parquet", "pdf", "pg", "pool", "proto", "proto.gen", "pty", "quic",
+    "ratelimit", "rational", "redis", "regex", "s3.sigv4", "schedule", "secp256k1", "semver",
+    "shader", "sketch", "snappy", "sql", "sql.pg", "sql.sqlite", "svg", "syntax", "tar",
+    "terminal", "text.font", "time", "timeline", "tls", "tls.awslc", "tls.io", "toml",
+    "tree_sitter", "trie", "tui", "ui", "ui.android", "ui.app", "ui.authority", "ui.desktop",
+    "ui.doc", "ui.handoff", "ui.render_plan", "ui.terminal", "ui.tokens", "ui.web", "uint",
+    "verify", "vt", "walk", "watch", "watch.cabi", "xml", "xz", "yaml", "zip",
 ]
 
 /// Returns true iff `head` is one of the 35 compiler-reserved builtin Blood root segments.
