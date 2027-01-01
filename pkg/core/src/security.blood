@@ -1,0 +1,114 @@
+namespace bloodpool.core
+
+priv fn ascii_lower_sec(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push(b + 32u8) } else { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Validates an allowlisted Git remote hostname (strict lowercase ASCII LDH labels, no port/userinfo/wildcards).
+pub fn is_valid_allowed_git_host(h: str) -> bool {
+    if h.len() == 0u64 || h.len() > 253u64 || h.starts_with(".") || h.ends_with(".") || h.contains("..") {
+        return false
+    }
+    for i in 0u64..h.len() {
+        let b = h.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates a confined relative subdirectory path (empty or clean relative segments, zero `..`,
+/// zero leading `/`, zero backslashes, zero control chars).
+pub fn is_confined_rel_subpath(subpath: str) -> bool {
+    if subpath.len() == 0u64 { return true }
+    if subpath.starts_with("/") || subpath.starts_with("\\") || subpath.contains("\\") { return false }
+    for i in 0u64..subpath.len() {
+        let b = subpath.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    for seg in subpath.split("/") {
+        if seg.len() == 0u64 || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+/// Renders a single canonical hardened POSIX `sh` Git wrapper shared by BOTH `bloodpool-server`
+/// and `bloodpool-runner` so recursive `blood pkg lock` / `blood pkg add` fetches strictly enforce:
+/// - Outer `*://*)` catch-all rejecting ALL non-lowercase-`https://` schemes (including `HTTPS://`!)
+/// - Exact lowercase host allowlist with zero userinfo (`@`) or custom ports (`:`)
+/// - Strict SCP-style `user@host:path` rejection
+/// - Quoted `exec "${real_git}"` with HTTP redirects & non-HTTPS Git protocols disabled.
+pub fn render_hardened_git_wrapper(real_git: str, allowed_hosts: [str], label: str) -> Option<str> {
+    if real_git.len() == 0u64 || !real_git.starts_with("/") {
+        return Option.None
+    }
+    for i in 0u64..real_git.len() {
+        let b = real_git.byte(i)
+        if b <= 0x20u8 || b >= 0x7fu8 || b == '"' || b == '\\' || b == '$' || b == '`' {
+            return Option.None
+        }
+    }
+    let host_cases = ""
+    for h in allowed_hosts {
+        let clean_h = ascii_lower_sec(h.trim())
+        if !is_valid_allowed_git_host(clean_h) {
+            return Option.None
+        }
+        host_cases = if host_cases.len() == 0u64 { clean_h } else { "${host_cases}|${clean_h}" }
+    }
+    if host_cases.len() == 0u64 {
+        return Option.None
+    }
+    let safe_lbl = if label.len() > 0u64 { label.clone() } else { "bloodpool" }
+    let s1 = r#"#!/bin/sh
+set -eu
+for arg in "$@"; do
+  case "$arg" in
+    *://*)
+      case "$arg" in
+        https://*)
+          rest="${arg#https://}"
+          host="${rest%%/*}"
+          case "$host" in
+            *@*|*:*) echo ""#
+    let s2 = r#": disallowed git URL host: $arg" >&2; exit 126 ;;
+          esac
+          host_lc="$(printf '%s' "$host" | tr 'A-Z' 'a-z')"
+          case "$host_lc" in
+            "#
+    let s3 = r#") ;;
+            *) echo ""#
+    let s4 = r#": disallowed git host: $host_lc" >&2; exit 126 ;;
+          esac
+          ;;
+        *)
+          echo ""#
+    let s5 = r#": non-HTTPS git URL rejected: $arg" >&2
+          exit 126
+          ;;
+      esac
+      ;;
+    *@*:*)
+      echo ""#
+    let s6 = r#": SCP-style git remote rejected: $arg" >&2
+      exit 126
+      ;;
+  esac
+done
+exec ""#
+    let s7 = r#"" \
+  -c http.followRedirects=false \
+  -c protocol.allow=user \
+  -c protocol.https.allow=always \
+  -c protocol.http.allow=never \
+  -c protocol.file.allow=never \
+  -c protocol.ssh.allow=never \
+  "$@"
+"#
+    Option.Some("${s1}${safe_lbl}${s2}${host_cases}${s3}${safe_lbl}${s4}${safe_lbl}${s5}${safe_lbl}${s6}${real_git}${s7}")
+}

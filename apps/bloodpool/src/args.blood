@@ -1569,26 +1569,16 @@ priv fn parse_auth_cmd(
                 return usage_err("invalid_ref_prefix", "invalid `--ref-prefix` '${ref_v}' for operation `${op_v}`", ref_hint, global.json)
             }
         }
-        return CliCommand.Auth {
-            args: AuthCliArgs {
-                subcommand_path: parsed.path.clone(),
-                positionals: norm_pos,
-                principal: (parsed.flag_value("principal") ?? "").trim(),
-                package_filter: (parsed.flag_value("package") ?? "").trim(),
-                oidc_operation: (parsed.flag_value("operation") ?? "publish").trim(),
-                oidc_vcs_origin: (parsed.flag_value("vcs-origin") ?? "https://github.com").trim(),
-                oidc_owner_id: (parsed.flag_value("owner-id") ?? "").trim(),
-                oidc_repo_id: (parsed.flag_value("repo-id") ?? "").trim(),
-                oidc_workflow: (parsed.flag_value("workflow") ?? "").trim(),
-                oidc_ref_prefix: (parsed.flag_value("ref-prefix") ?? "refs/tags/").trim(),
-                global: global.clone(),
-            }
-        }
+        return build_auth_cli_cmd(parsed, move norm_pos, global)
     }
+    build_auth_cli_cmd(parsed, parsed.positionals.clone(), global)
+}
+
+priv fn build_auth_cli_cmd(parsed: MatchedCmd, move positionals: Vec<str>, global: GlobalCliOpts) -> CliCommand {
     CliCommand.Auth {
         args: AuthCliArgs {
             subcommand_path: parsed.path.clone(),
-            positionals: parsed.positionals.clone(),
+            positionals,
             principal: (parsed.flag_value("principal") ?? "").trim(),
             package_filter: (parsed.flag_value("package") ?? "").trim(),
             oidc_operation: (parsed.flag_value("operation") ?? "publish").trim(),

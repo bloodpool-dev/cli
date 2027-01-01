@@ -1,7 +1,7 @@
 /// Bloodpool CLI (`bloodpool`): publish check, rename, name check, and capability-audited package management.
 Package {
     name: "bloodpool.cli"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     entry: "bloodpool.cli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]

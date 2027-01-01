@@ -817,18 +817,6 @@ priv fn run_auth_key_add(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, 
     }
 }
 
-priv fn parse_pos_i64_auth(s: str) -> Option<i64> {
-    let t = s.trim()
-    if t.len() == 0u64 || t.len() > 18u64 { return Option.None }
-    let acc: i64 = 0i64
-    for i in 0u64..t.len() {
-        let b = t.byte(i)
-        if b < '0' || b > '9' { return Option.None }
-        acc = acc * 10i64 + (b - '0').to_i64()
-    }
-    if acc <= 0i64 { Option.None } else { Option.Some(acc) }
-}
-
 priv fn run_auth_key_revoke(args: AuthCliArgs) -> AuthReport needs { RegistryHttp, std.sys.Env, std.sys.Fs } {
     let reg = args.global.registry.clone()
     let (cred_opt, cred_err) = load_cred_or_auth_err("auth key revoke", reg)
@@ -840,7 +828,7 @@ priv fn run_auth_key_revoke(args: AuthCliArgs) -> AuthReport needs { RegistryHtt
             hint: "run `bloodpool auth login` first",
         })
     }
-    let Option.Some(key_id) = parse_pos_i64_auth(args.positionals[0u64]) else {
+    let Option.Some(key_id) = parse_pos_i64_cli(args.positionals[0u64]) else {
         return auth_err_report("auth key revoke", reg, 2u8, CliErrorDetail {
             code: "invalid_key_id",
             message: "invalid key ID '${args.positionals[0u64]}' (expected positive integer)",

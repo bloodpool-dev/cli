@@ -654,3 +654,23 @@ test "universal parse_target enforces all 6 explicit rules without disk probing"
     assert parse_target("pkg/core", hosts) is ParsedTarget.Ambiguous { code: "ambiguous_slash_target", .. }
     assert parse_target("bluet/fletcher4", hosts) is ParsedTarget.Ambiguous { code: "ambiguous_slash_target", .. }
 }
+
+test "P0 regression: multi-byte UTF-8 outside strings never traps source_lint, and hardened git wrapper blocks SSRF schemes" {
+    // Previously sliced 1 byte out of multi-byte UTF-8 (`é`, CJK, emoji) outside strings/comments and trapped!
+    let utf8_src = "namespace alice.demo\n// ok\nlet café = 1\nlet 中文 = 🔥\npub fn émain() {}\n"
+    assert !detect_stray_main(utf8_src)
+    assert !detect_host_provide(utf8_src)
+    assert !detect_unsafe_usage(utf8_src)
+    let utf8_with_main = "let 中文 = 1\npub fn main() {}\n"
+    assert detect_stray_main(utf8_with_main)
+
+    // Unified hardened Git wrapper enforces outer `*://*)` catch-all (blocks `HTTPS://`), SCP `*@*:*`, and quoted `exec`!
+    let Option.Some(wrap) = render_hardened_git_wrapper("/usr/bin/git", ["github.com", "gitlab.com"], "bloodpool-runner") else {
+        assert false; return
+    }
+    assert wrap.contains("*://*)") && wrap.contains("https://*)") && wrap.contains("*@*:*)")
+    assert wrap.contains("exec \"/usr/bin/git\"") && wrap.contains("github.com|gitlab.com")
+    assert render_hardened_git_wrapper("git", ["github.com"], "x") is Option.None
+    assert render_hardened_git_wrapper("/usr/bin/git", ["evil;id"], "x") is Option.None
+    assert is_confined_rel_subpath("pkg/core") && !is_confined_rel_subpath("../escape") && !is_confined_rel_subpath("/abs")
+}

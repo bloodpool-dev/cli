@@ -329,6 +329,12 @@ priv fn tokenize_words_and_punct(code: str) -> Vec<str> {
             toks.push(code[start..i].clone())
             continue
         }
+        // Never slice a single byte out of a multi-byte UTF-8 sequence (prevents runtime utf8_boundary trap!).
+        if b >= 0x80u8 {
+            while i < n && code.byte(i) >= 0x80u8 { i += 1u64 }
+            toks.push("?")
+            continue
+        }
         toks.push(code[i..(i + 1u64)].clone())
         i += 1u64
     }

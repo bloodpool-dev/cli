@@ -930,7 +930,7 @@ pub fn pick_highest_nonyanked_release(idx: SparseIndexDocCli) -> Option<SparseRe
     let best_pre: Option<SparseReleaseEntryCli> = Option.None
     for r in idx.releases {
         if r.yanked || !bloodpool.core.is_valid_semver(r.version) { continue }
-        if !r.version.contains("-") {
+        if !bloodpool.core.is_prerelease(r.version) {
             match best_stable {
                 Option.None => best_stable = Option.Some(r.clone())
                 Option.Some(cur) => {
@@ -1316,12 +1316,12 @@ pub fn run_add(args: AddArgs) -> AddReport needs {
     let blood_bin = std.sys.Env.var("BLOOD_BIN") ?? "blood"
     let findings: Vec<bloodpool.core.Finding> = []
 
-    // Blood v0.0.26 `blood pkg add` strictly disallows `http://` Git remotes — fail fast BEFORE any HTTP I/O!
+    // Native `blood pkg add` strictly disallows `http://` Git remotes — fail fast BEFORE any HTTP I/O!
     if args.target_parsed is bloodpool.core.ParsedTarget.RemoteVcs { is_insecure_http: true, .. } {
         findings.push(bloodpool.core.Finding {
             severity: "error",
             code: "insecure_http_unsupported_by_toolchain",
-            message: "Blood v0.0.26 `blood pkg add` only accepts `https://` Git remotes; plain `http://` cannot be installed natively",
+            message: "native `blood pkg add` only accepts `https://` Git remotes; plain `http://` cannot be installed natively",
             hint: "switch the repository URL to `https://`",
         })
         return empty_add_report(args, 1u8, "insecure_http_unsupported_by_toolchain", args.name, "", findings)

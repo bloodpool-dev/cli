@@ -33,11 +33,6 @@ pub enum ParsedTarget {
     }
 }
 
-/// Returns true iff `s` contains no NUL, CR, or LF control characters (dogfooding `bluet.shellquote`).
-pub fn is_safe_cli_arg(s: str) -> bool {
-    bluet.shellquote.is_safe_arg(s)
-}
-
 /// POSIX single-quote shell escaping (`'` -> `'\''`) dogfooding `bluet.shellquote`.
 pub fn shell_quote_posix(s: str) -> str {
     bluet.shellquote.quote_posix(s)
