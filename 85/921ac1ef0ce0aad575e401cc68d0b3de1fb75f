@@ -1,0 +1,31 @@
+apps/bloodpool/package.blood
+  s_3eb9f49a2282e9::t_205ae049716164 4
+apps/bloodpool/src/add.blood
+  s_3eb9f49a2282e9::t_1c608b02dd4135 933,1319,1324
+apps/bloodpool/src/args.blood
+  s_3eb9f49a2282e9::t_c31e68bfd23648 1572,1574-1577,1581
+apps/bloodpool/src/auth.blood
+  s_3eb9f49a2282e9::t_ddb52d850681ec 831
+pkg/core/src/core_tests.blood
+  s_3eb9f49a2282e9::t_4b33eb92ee6a3a 657-676
+pkg/core/src/security.blood
+  s_3eb9f49a2282e9::t_82cd63ad6807a7 1-114
+pkg/core/src/source_lint.blood
+  s_3eb9f49a2282e9::t_ee5e152c52adad 332-337
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "85921ac1ef0ce0aad575e401cc68d0b3de1fb75f",
+  "prompts": {},
+  "sessions": {
+    "s_3eb9f49a2282e9": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d42cdcd12ffdIwEPN1sJuGHWo0",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "BlueT - Matthew Lien - 練喆明 <BlueT@BlueT.org>"
+    }
+  }
+}
