@@ -1,0 +1,33 @@
+.github/workflows/ci.yml
+  s_3eb9f49a2282e9::t_4a0cf2be496be1 13,16,26
+.github/workflows/release.yml
+  s_3eb9f49a2282e9::t_cc0e49d03a097a 22,68
+README.md
+  s_3eb9f49a2282e9::t_66889aa0014590 5,27
+apps/bloodpool/src/http_client.blood
+  s_3eb9f49a2282e9::t_14af5e8c85f240 341-342,344
+apps/bloodpool/src/name_check.blood
+  s_3eb9f49a2282e9::t_1ecfa0752a80a9 21
+package.lock
+  s_3eb9f49a2282e9::t_765db07cfc3539 23-25
+pkg/core/src/core_tests.blood
+  s_3eb9f49a2282e9::t_b2ff710f031b5d 564,566,674-676
+pkg/core/src/naming.blood
+  s_3eb9f49a2282e9::t_2ed73760616b31 20-30,87,89,92-107
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8560f0ffccbb1a1c375c4f30265294590be2b7c4",
+  "prompts": {},
+  "sessions": {
+    "s_3eb9f49a2282e9": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d42cdcd12ffdIwEPN1sJuGHWo0",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "BlueT - Matthew Lien - 練喆明 <BlueT@BlueT.org>"
+    }
+  }
+}
